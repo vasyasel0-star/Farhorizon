@@ -251,6 +251,19 @@ public final class FarRenderer {
         float maxY = level.getMaxBuildHeight() + 64f - (float) camY;
         boolean cull = FarConfig.frustumCulling;
 
+        // Shader pack active (Oculus/Iris): we are drawing into the pack's G-buffer. Write only the first colour
+        // attachment (colortex0) and leave the others untouched; skip entirely if nothing is drawn to colour
+        // (depth-only passes such as the shadow map).
+        int[] prevDraw = null;
+        if (ShaderCompat.packInUse()) {
+            int n = Math.max(1, Math.min(8, GL11.glGetInteger(GL20.GL_MAX_DRAW_BUFFERS)));
+            prevDraw = new int[n];
+            for (int i = 0; i < n; i++) prevDraw[i] = GL11.glGetInteger(GL20.GL_DRAW_BUFFER0 + i);
+            if (prevDraw[0] == GL11.GL_NONE) return;
+            GL20.glDrawBuffers(new int[]{prevDraw[0]});
+            RenderSystem.colorMask(true, true, true, true);
+        }
+
         int prevProgram = GL11.glGetInteger(GL20.GL_CURRENT_PROGRAM);
         RenderSystem.enableDepthTest();
         RenderSystem.depthFunc(GL11.GL_LEQUAL);
@@ -326,6 +339,7 @@ public final class FarRenderer {
 
         GL30.glBindVertexArray(0);
         GL20.glUseProgram(prevProgram);
+        if (prevDraw != null) GL20.glDrawBuffers(prevDraw);
         VertexBuffer.unbind();
         RenderSystem.enableCull();
         RenderSystem.depthFunc(GL11.GL_LEQUAL);

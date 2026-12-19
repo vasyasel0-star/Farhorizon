@@ -20,10 +20,14 @@ public final class FarConfig {
     public static final ForgeConfigSpec.BooleanValue DISK_CACHE;
     public static final ForgeConfigSpec.IntValue SAMPLES_PER_PASS;
     public static final ForgeConfigSpec.IntValue UPLOAD_ROWS;
+    public static final ForgeConfigSpec.BooleanValue SHADER_COMPAT;
+    public static final ForgeConfigSpec.BooleanValue ENTITY_CULLING;
+    public static final ForgeConfigSpec.IntValue ENTITY_CULL_RANGE;
+    public static final ForgeConfigSpec.IntValue ENTITY_CULL_INTERVAL;
 
     static {
         ForgeConfigSpec.Builder b = new ForgeConfigSpec.Builder();
-        ENABLED = b.comment("Master switch for the far terrain renderer.")
+        ENABLED = b.comment("Master switch for the far terrain renderer (entity culling has its own switch).")
                 .define("enabled", true);
         FAR_DISTANCE = b.comment("How far the LOD terrain is drawn, in chunks (16 blocks each).")
                 .defineInRange("farDistanceChunks", 160, 32, 512);
@@ -45,13 +49,23 @@ public final class FarConfig {
                 .defineInRange("samplesPerPass", 4000, 500, 40000);
         UPLOAD_ROWS = b.comment("Max texture rows uploaded to the GPU per level per frame.")
                 .defineInRange("uploadRowsPerFrame", 48, 8, 256);
+        SHADER_COMPAT = b.comment("Draw the far terrain while a shader pack (Oculus/Iris) is active, into the pack's G-buffer.",
+                        "The look depends on the pack. If it looks wrong, turn this off: far terrain is then disabled while a pack is on.")
+                .define("shaderCompat", true);
+        ENTITY_CULLING = b.comment("Skip rendering of living entities that are hidden behind solid blocks (like the Entity Culling mod).")
+                .define("entityCulling", true);
+        ENTITY_CULL_RANGE = b.comment("Entities farther than this (blocks) are never occlusion-tested and render normally.")
+                .defineInRange("entityCullRange", 64, 16, 128);
+        ENTITY_CULL_INTERVAL = b.comment("How often (ticks) an entity's visibility is re-checked. Lower = less pop-in, more CPU.")
+                .defineInRange("entityCullInterval", 3, 1, 20);
         SPEC = b.build();
     }
 
     // baked values (safe defaults before the config is loaded)
-    public static volatile boolean enabled = true, frustumCulling = true, generateUnloaded = true, diskCache = true;
+    public static volatile boolean enabled = true, frustumCulling = true, generateUnloaded = true, diskCache = true,
+            shaderCompat = true, entityCulling = true;
     public static volatile int farDistance = 160, gridSize = 256, heightBias = 2, fogStart = 70,
-            vanillaOverlap = 1, samplesPerPass = 4000, uploadRows = 48;
+            vanillaOverlap = 1, samplesPerPass = 4000, uploadRows = 48, entityCullRange = 64, entityCullInterval = 3;
 
     private FarConfig() {}
 
@@ -72,6 +86,10 @@ public final class FarConfig {
             diskCache = DISK_CACHE.get();
             samplesPerPass = SAMPLES_PER_PASS.get();
             uploadRows = UPLOAD_ROWS.get();
+            shaderCompat = SHADER_COMPAT.get();
+            entityCulling = ENTITY_CULLING.get();
+            entityCullRange = ENTITY_CULL_RANGE.get();
+            entityCullInterval = ENTITY_CULL_INTERVAL.get();
         } catch (IllegalStateException notLoadedYet) {
             // keep defaults
         }

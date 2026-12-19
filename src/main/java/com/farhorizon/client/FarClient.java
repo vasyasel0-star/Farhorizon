@@ -11,7 +11,6 @@ import net.minecraftforge.client.event.RenderLevelStageEvent;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.event.level.ChunkEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
-import net.minecraftforge.fml.ModList;
 import net.minecraftforge.fml.common.Mod;
 
 /** Forge-bus event glue (client only). */
@@ -24,11 +23,11 @@ public final class FarClient {
     private FarClient() {}
 
     private static boolean incompatible() {
-        // Shader packs render into G-buffers with their own pipeline; our plain color output does not fit there.
-        if (ModList.get().isLoaded("oculus")) {
+        // With shaderCompat on we draw into the pack's G-buffer (see FarRenderer). With it off, keep the old behaviour.
+        if (!FarConfig.shaderCompat && ShaderCompat.packInUse()) {
             if (!warnedIncompat) {
                 warnedIncompat = true;
-                FarHorizon.LOGGER.warn("Far Horizon: Oculus detected - far terrain is disabled (shader pack pipeline not supported).");
+                FarHorizon.LOGGER.warn("Far Horizon: shader pack active and shaderCompat is off - far terrain is disabled.");
             }
             return true;
         }
@@ -73,7 +72,7 @@ public final class FarClient {
     public static void onRender(RenderLevelStageEvent e) {
         if (e.getStage() != RenderLevelStageEvent.Stage.AFTER_SOLID_BLOCKS) return;
         FarSession s = session;
-        if (s == null) return;
+        if (s == null || ShaderCompat.shadowPass()) return;
         try {
             s.render(e.getPoseStack().last().pose(), e.getProjectionMatrix(), e.getCamera(), e.getPartialTick());
         } catch (Throwable t) {

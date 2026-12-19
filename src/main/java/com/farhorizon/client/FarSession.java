@@ -3,6 +3,7 @@ package com.farhorizon.client;
 import com.farhorizon.FarConfig;
 import com.farhorizon.FarHorizon;
 import com.farhorizon.data.ColumnStore;
+import com.mojang.blaze3d.platform.GlStateManager;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -13,6 +14,8 @@ import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.phys.Vec3;
 import net.minecraftforge.fml.loading.FMLPaths;
 import org.joml.Matrix4f;
+import org.lwjgl.opengl.GL11;
+import org.lwjgl.opengl.GL13;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -128,18 +131,27 @@ public final class FarSession {
 
     /** Called from the render thread at the right render stage. */
     public void render(Matrix4f view, Matrix4f proj, Camera cam, float partialTick) {
-        Vec3 p = cam.getPosition();
-        worker.camX = p.x;
-        worker.camZ = p.z;
+        // We bind our own textures; put the texture state back afterwards (matters when a shader pack is active).
+        int prevActive = GL11.glGetInteger(GL13.GL_ACTIVE_TEXTURE);
+        GlStateManager._activeTexture(GL13.GL_TEXTURE0);
+        int prevTex = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
+        try {
+            Vec3 p = cam.getPosition();
+            worker.camX = p.x;
+            worker.camZ = p.z;
 
-        TerrainWorker.Update u;
-        while ((u = worker.out.poll()) != null) {
-            worker.pending.decrementAndGet();
-            levels[u.level()].apply(u);
+            TerrainWorker.Update u;
+            while ((u = worker.out.poll()) != null) {
+                worker.pending.decrementAndGet();
+                levels[u.level()].apply(u);
+            }
+            for (ClipLevel l : levels) l.upload(FarConfig.uploadRows);
+
+            if (renderer.isOk()) renderer.draw(this, view, proj, cam, partialTick);
+        } finally {
+            GlStateManager._bindTexture(prevTex);
+            GlStateManager._activeTexture(prevActive);
         }
-        for (ClipLevel l : levels) l.upload(FarConfig.uploadRows);
-
-        if (renderer.isOk()) renderer.draw(this, view, proj, cam, partialTick);
     }
 
     public void disableRenderer() {
