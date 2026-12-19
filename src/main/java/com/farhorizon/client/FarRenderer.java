@@ -52,7 +52,7 @@ public final class FarRenderer {
             """;
 
     private static final String VERT = COMMON + """
-            in vec2 aGrid;
+            in vec3 aGrid;               // smooth mesh: (x, z, 0)   blocky mesh: (cellX, cellZ, vertexType 0..7)
             uniform mat4 uProj;
             uniform mat4 uView;
             uniform sampler2D uData;
@@ -62,6 +62,7 @@ public final class FarRenderer {
             uniform float uCamY;
             uniform float uBias;
             uniform float uSea;
+            uniform int uBlocky;
             out vec3 vColor;
             out vec3 vSide;
             out float vWater;
@@ -70,28 +71,72 @@ public final class FarRenderer {
             out vec3 vNormal;
             out float vViewZ;
             flat out vec2 vCell;
+            flat out float fWall;        // blocky only (taken from the triangle's last vertex)
+            flat out vec3 fWallColor;
+            flat out float fShade;
 
             vec3 unpackRGB(float f) {
                 int v = int(f + 0.5);
                 return vec3(float((v >> 16) & 255), float((v >> 8) & 255), float(v & 255)) / 255.0;
             }
             void main() {
-                ivec2 c = uBase + ivec2(aGrid);
+                ivec2 c = uBase + ivec2(aGrid.xy);
                 vec4 d = fetchCell(uData, c);
                 float known = d.a > -50000.0 ? 1.0 : 0.0;
                 float h = known > 0.5 ? d.a : uSea;
-                float hl = fetchCell(uData, c + ivec2(-1, 0)).a;
-                float hr = fetchCell(uData, c + ivec2(1, 0)).a;
-                float hd = fetchCell(uData, c + ivec2(0, -1)).a;
-                float hu = fetchCell(uData, c + ivec2(0, 1)).a;
-                if (hl < -50000.0) hl = h;
-                if (hr < -50000.0) hr = h;
-                if (hd < -50000.0) hd = h;
-                if (hu < -50000.0) hu = h;
-                vNormal = normalize(vec3(hl - hr, 2.0 * uCell, hd - hu));
-                vec3 rel = vec3((aGrid.x + 0.5) * uCell + uOffset.x,
-                                h - uBias - uCamY,
-                                (aGrid.y + 0.5) * uCell + uOffset.y);
+                vec3 rel;
+                fWall = 0.0;
+                fWallColor = vec3(0.0);
+                fShade = 1.0;
+                if (uBlocky == 1) {
+                    // every cell is a column: 4 top corners (type 0-3), 2 bottom corners of the east wall (4,5)
+                    // and 2 of the south wall (6,7). Wall top edges reuse top corners.
+                    int t = int(aGrid.z + 0.5);
+                    vec2 corner;
+                    ivec2 nb = ivec2(0);
+                    bool wall = false;
+                    if (t < 4) {
+                        corner = vec2(float(t & 1), float((t >> 1) & 1));
+                    } else if (t < 6) {
+                        corner = vec2(1.0, float(t - 4));
+                        nb = ivec2(1, 0);
+                        wall = true;
+                        fShade = 0.6;
+                    } else {
+                        corner = vec2(float(t - 6), 1.0);
+                        nb = ivec2(0, 1);
+                        wall = true;
+                        fShade = 0.8;
+                    }
+                    float y = h;
+                    vec3 wallCol = known > 0.5 ? unpackRGB(d.g) : vec3(0.0);
+                    if (wall && known > 0.5) {
+                        vec4 dn = fetchCell(uData, c + nb);
+                        if (dn.a > -50000.0) {
+                            y = dn.a;                                   // wall reaches down/up to the neighbour's top
+                            if (dn.a > h) wallCol = unpackRGB(dn.g);    // the taller column owns the wall material
+                        }
+                    }
+                    fWall = wall ? 1.0 : 0.0;
+                    fWallColor = wallCol;
+                    vNormal = vec3(0.0, 1.0, 0.0);
+                    rel = vec3((aGrid.x + corner.x) * uCell + uOffset.x,
+                               y - uBias - uCamY,
+                               (aGrid.y + corner.y) * uCell + uOffset.y);
+                } else {
+                    float hl = fetchCell(uData, c + ivec2(-1, 0)).a;
+                    float hr = fetchCell(uData, c + ivec2(1, 0)).a;
+                    float hd = fetchCell(uData, c + ivec2(0, -1)).a;
+                    float hu = fetchCell(uData, c + ivec2(0, 1)).a;
+                    if (hl < -50000.0) hl = h;
+                    if (hr < -50000.0) hr = h;
+                    if (hd < -50000.0) hd = h;
+                    if (hu < -50000.0) hu = h;
+                    vNormal = normalize(vec3(hl - hr, 2.0 * uCell, hd - hu));
+                    rel = vec3((aGrid.x + 0.5) * uCell + uOffset.x,
+                               h - uBias - uCamY,
+                               (aGrid.y + 0.5) * uCell + uOffset.y);
+                }
                 vRel = rel;
                 vColor = known > 0.5 ? unpackRGB(d.r) : vec3(0.0);
                 vSide = known > 0.5 ? unpackRGB(d.g) : vec3(0.0);
@@ -113,14 +158,22 @@ public final class FarRenderer {
             in vec3 vNormal;
             in float vViewZ;
             flat in vec2 vCell;
+            flat in float fWall;
+            flat in vec3 fWallColor;
+            flat in float fShade;
             uniform float uFogStart;
             uniform float uFogEnd;
             uniform vec3 uFogColor;
             uniform float uLight;
             uniform float uNoise;
+            uniform float uCell;
+            uniform int uBlocky;
+            uniform float uOuter;      // this band is drawn up to this chebyshev distance
+            uniform float uFineOuter;  // the finer band covers everything up to this distance
             // finer level (fallback): this level is only drawn where the finer one has no data
             uniform sampler2D uFine;
             uniform int uHasFine;
+            uniform int uFineBlocky;
             uniform ivec2 uFineBase;
             uniform vec2 uFineOffset;
             uniform float uFineCell;
@@ -134,16 +187,23 @@ public final class FarRenderer {
             uniform int uDepthMode;
             uniform float uDepthK;
             uniform float uDepthN;
-            uniform float uDepthZ0;
-            uniform float uDepthD0;
+            uniform float uDepthZs;
+            uniform float uDepthZMax;
+            uniform float uDepthC;
             out vec4 fragColor;
 
             float hash(vec2 p) {
                 return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);
             }
+            // exact vanilla depth up to uDepthZs, beyond that the distance is squeezed into (uDepthZs, uDepthZMax)
+            // so a shader pack (fog, DoF, TAA) still treats the LOD as real terrain and not as sky / full fog
             float lodDepth(float z) {
-                if (z <= uDepthZ0) return uDepthK * (1.0 - uDepthN / z);
-                return 1.0 - (1.0 - uDepthD0) * uDepthZ0 / z; // beyond the vanilla far plane: squeezed in below 1.0
+                float e = z;
+                if (z > uDepthZs) {
+                    float u = z - uDepthZs;
+                    e = uDepthZs + (uDepthZMax - uDepthZs) * u / (u + uDepthC);
+                }
+                return uDepthK * (1.0 - uDepthN / e);
             }
             void main() {
                 // derivatives first, before any discard
@@ -153,6 +213,8 @@ public final class FarRenderer {
                 if (vKnown < 0.999) discard;
                 float dist = length(vRel);
                 if (dist > uFogEnd) discard;
+                float cheb = max(abs(vRel.x), abs(vRel.z));
+                if (cheb > uOuter) discard;
 
                 if (uUseMask == 1) {
                     ivec2 ci = ivec2(floor((vRel.xz + uCamFrac) / 16.0));
@@ -161,26 +223,40 @@ public final class FarRenderer {
                         if (texelFetch(uMask, a, 0).r > 0.5) discard;
                     }
                 }
-                if (uHasFine == 1) {
-                    ivec2 q = ivec2(floor((vRel.xz - uFineOffset) / uFineCell - 0.5));
-                    if (q.x >= 0 && q.y >= 0 && q.x < uRes - 1 && q.y < uRes - 1) {
-                        ivec2 c0 = uFineBase + q;
-                        if (fetchCell(uFine, c0).a > -50000.0
-                                && fetchCell(uFine, c0 + ivec2(1, 0)).a > -50000.0
-                                && fetchCell(uFine, c0 + ivec2(0, 1)).a > -50000.0
-                                && fetchCell(uFine, c0 + ivec2(1, 1)).a > -50000.0) discard;
+                if (uHasFine == 1 && cheb < uFineOuter - uCell) { // one coarse cell of overlap hides the seam
+                    if (uFineBlocky == 1) {
+                        ivec2 q = ivec2(floor((vRel.xz - uFineOffset) / uFineCell));
+                        if (q.x >= 0 && q.y >= 0 && q.x < uRes && q.y < uRes) {
+                            if (fetchCell(uFine, uFineBase + q).a > -50000.0) discard;
+                        }
+                    } else {
+                        ivec2 q = ivec2(floor((vRel.xz - uFineOffset) / uFineCell - 0.5));
+                        if (q.x >= 0 && q.y >= 0 && q.x < uRes - 1 && q.y < uRes - 1) {
+                            ivec2 c0 = uFineBase + q;
+                            if (fetchCell(uFine, c0).a > -50000.0
+                                    && fetchCell(uFine, c0 + ivec2(1, 0)).a > -50000.0
+                                    && fetchCell(uFine, c0 + ivec2(0, 1)).a > -50000.0
+                                    && fetchCell(uFine, c0 + ivec2(1, 1)).a > -50000.0) discard;
+                        }
                     }
                 }
 
-                // steep faces (cliffs, building walls) use the wall color
-                float steep = 1.0 - smoothstep(0.35, 0.75, fn.y);
-                vec3 base = mix(vColor, vSide, steep);
-                vec3 n = normalize(mix(normalize(vNormal), fn, steep));
-
-                float diff = 0.55 + 0.45 * max(dot(n, normalize(vec3(0.4, 0.8, 0.3))), 0.0);
+                vec3 base;
+                float diff;
+                if (uBlocky == 1) {
+                    // classic block face shading: top 1.0, north/south 0.8, east/west 0.6
+                    base = fWall > 0.5 ? fWallColor : vColor;
+                    diff = fShade;
+                } else {
+                    // steep faces (cliffs) use the wall color
+                    float steep = 1.0 - smoothstep(0.35, 0.75, fn.y);
+                    base = mix(vColor, vSide, steep);
+                    vec3 n = normalize(mix(normalize(vNormal), fn, steep));
+                    diff = 0.55 + 0.45 * max(dot(n, normalize(vec3(0.4, 0.8, 0.3))), 0.0);
+                }
                 float grain = 1.0 + (hash(vCell) - 0.5) * uNoise;
                 vec3 col = base * grain * diff * uLight;
-                if (vWater > 0.5) {
+                if (vWater > 0.5 && fWall < 0.5) {
                     col *= mix(1.0, 0.45, 1.0 - exp(-vWater * 0.07)); // deeper water is darker
                 }
                 float f = smoothstep(uFogStart, uFogEnd, dist);
@@ -191,7 +267,9 @@ public final class FarRenderer {
 
     private final int res;
     private int program, vao, vbo, ebo;
-    private int[] tileStart;
+    private int vaoB, vboB, eboB;
+    private int[] tileStart, tileStartB;
+    private boolean blockyBuilt;
     private boolean ok;
 
     private final java.util.HashMap<String, Integer> uni = new java.util.HashMap<>();
@@ -296,6 +374,58 @@ public final class FarRenderer {
         VertexBuffer.unbind();
     }
 
+    /** Block-column mesh: per cell 8 vertices (4 top corners + 2 bottom corners of its east wall + 2 of its south wall). */
+    private void buildBlockyMesh() {
+        int cells = res * res;
+        java.nio.ShortBuffer vb = BufferUtils.createShortBuffer(cells * 8 * 4);
+        for (int z = 0; z < res; z++) {
+            for (int x = 0; x < res; x++) {
+                for (int t = 0; t < 8; t++) {
+                    vb.put((short) x).put((short) z).put((short) t).put((short) 0);
+                }
+            }
+        }
+        vb.flip();
+
+        int tiles = res / TILE;
+        tileStartB = new int[tiles * tiles + 1];
+        IntBuffer ib = BufferUtils.createIntBuffer(cells * 18);
+        int pos = 0;
+        for (int tz = 0; tz < tiles; tz++) {
+            for (int tx = 0; tx < tiles; tx++) {
+                tileStartB[tz * tiles + tx] = pos;
+                for (int qz = tz * TILE; qz < (tz + 1) * TILE; qz++) {
+                    for (int qx = tx * TILE; qx < (tx + 1) * TILE; qx++) {
+                        int b = (qz * res + qx) * 8;
+                        // triangles end with the vertex that carries the flat (per-face) data: top corners for the
+                        // top face, a bottom corner for walls
+                        ib.put(b).put(b + 2).put(b + 1).put(b + 1).put(b + 2).put(b + 3);       // top
+                        ib.put(b + 1).put(b + 3).put(b + 4).put(b + 3).put(b + 5).put(b + 4);   // east wall
+                        ib.put(b + 2).put(b + 3).put(b + 6).put(b + 3).put(b + 7).put(b + 6);   // south wall
+                        pos += 18;
+                    }
+                }
+            }
+        }
+        tileStartB[tiles * tiles] = pos;
+        ib.flip();
+
+        vaoB = GL30.glGenVertexArrays();
+        GL30.glBindVertexArray(vaoB);
+        vboB = GL15.glGenBuffers();
+        GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, vboB);
+        GL15.glBufferData(GL15.GL_ARRAY_BUFFER, vb, GL15.GL_STATIC_DRAW);
+        GL20.glEnableVertexAttribArray(0);
+        GL20.glVertexAttribPointer(0, 3, GL11.GL_SHORT, false, 8, 0L);
+        eboB = GL15.glGenBuffers();
+        GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, eboB);
+        GL15.glBufferData(GL15.GL_ELEMENT_ARRAY_BUFFER, ib, GL15.GL_STATIC_DRAW);
+        GL30.glBindVertexArray(0);
+        GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, 0);
+        VertexBuffer.unbind();
+        blockyBuilt = true;
+    }
+
     private void setMat(int loc, Matrix4f m) {
         m.get(mat);
         GL20.glUniformMatrix4fv(loc, false, mat);
@@ -360,6 +490,9 @@ public final class FarRenderer {
             RenderSystem.colorMask(true, true, true, true);
         }
 
+        int blockyN = Math.min(FarConfig.blockyLevels, s.levels.length);
+        if (blockyN > 0 && !blockyBuilt) buildBlockyMesh();
+
         int prevProgram = GL11.glGetInteger(GL20.GL_CURRENT_PROGRAM);
         GlStateManager._activeTexture(GL13.GL_TEXTURE1);
         int prevTex1 = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
@@ -393,11 +526,21 @@ public final class FarRenderer {
             GL20.glUniform1i(u("uDepthMode"), depthOk ? 1 : 0);
             if (depthOk) {
                 double k = vf / (double) (vf - vn);
-                double z0 = 0.99 * vf;
+                float zMax, zs, cc;
+                if (FarConfig.shaderDepthCompress) {
+                    zMax = 0.95f * vf;
+                    zs = Math.min(rd * 16f, 0.5f * zMax);
+                    cc = Math.max(1f, (far - zs) * 0.35f);
+                } else {
+                    zs = 0.99f * vf;
+                    zMax = 0.9999f * vf;
+                    cc = Math.max(1f, far);
+                }
                 GL20.glUniform1f(u("uDepthK"), (float) k);
                 GL20.glUniform1f(u("uDepthN"), vn);
-                GL20.glUniform1f(u("uDepthZ0"), (float) z0);
-                GL20.glUniform1f(u("uDepthD0"), (float) (k * (1.0 - vn / z0)));
+                GL20.glUniform1f(u("uDepthZs"), zs);
+                GL20.glUniform1f(u("uDepthZMax"), zMax);
+                GL20.glUniform1f(u("uDepthC"), cc);
             }
 
             int camCx = (int) Math.floor(camX / 16.0), camCz = (int) Math.floor(camZ / 16.0);
@@ -424,9 +567,15 @@ public final class FarRenderer {
                 ClipLevel L = s.levels[li];
                 int cell = L.cell;
                 float offX = ox[li], offZ = oz[li];
+                boolean bl = li < blockyN;
+                int[] ts = bl ? tileStartB : tileStart;
+                GL30.glBindVertexArray(bl ? vaoB : vao);
                 // Coarse levels are culled only where the finer level reliably has data (its inner ~75%);
                 // the outer ring stays drawn as a fallback and the shader discards it wherever the finer level is known.
-                float hole = li == 0 ? 0f : (res / 2f - res / 8f) * (cell / 2f);
+                float outer = FarConfig.lodOuter(li, nl, res);
+                float fineOuter = li == 0 ? 0f : FarConfig.lodOuter(li - 1, nl, res);
+                // skip coarse tiles that lie entirely inside the finer band (its inner 75% is reliably loaded)
+                float hole = fineOuter * 0.75f;
 
                 GlStateManager._activeTexture(GL13.GL_TEXTURE2);
                 GlStateManager._bindTexture(s.levels[Math.max(0, li - 1)].texId);
@@ -436,13 +585,18 @@ public final class FarRenderer {
                 GL20.glUniform2i(u("uBase"), (int) bx[li], (int) bz[li]);
                 GL20.glUniform2f(u("uOffset"), offX, offZ);
                 GL20.glUniform1f(u("uCell"), cell);
-                GL20.glUniform1f(u("uBias"), FarConfig.heightBias * (float) (1 << li));
+                GL20.glUniform1i(u("uBlocky"), bl ? 1 : 0);
+                GL20.glUniform1f(u("uOuter"), outer);
+                GL20.glUniform1f(u("uFineOuter"), fineOuter);
+                // real block tops only need a small offset against the vanilla surface; smooth levels sink more
+                GL20.glUniform1f(u("uBias"), bl ? FarConfig.heightBias * 0.25f * cell : FarConfig.heightBias * (float) (1 << li));
                 GL20.glUniform1f(u("uNoise"), li < 2 ? 0.10f : 0.05f);
                 GL20.glUniform1i(u("uHasFine"), li > 0 ? 1 : 0);
                 if (li > 0) {
                     GL20.glUniform2i(u("uFineBase"), (int) bx[li - 1], (int) bz[li - 1]);
                     GL20.glUniform2f(u("uFineOffset"), ox[li - 1], oz[li - 1]);
                     GL20.glUniform1f(u("uFineCell"), cell / 2f);
+                    GL20.glUniform1i(u("uFineBlocky"), (li - 1) < blockyN ? 1 : 0);
                 }
 
                 int run = -1;
@@ -450,10 +604,12 @@ public final class FarRenderer {
                     boolean vis = false;
                     if (t < total) {
                         int tx = t % tiles, tz = t / tiles;
-                        int gx0 = tx * TILE, gx1 = Math.min(gx0 + TILE, res - 1);
-                        int gz0 = tz * TILE, gz1 = Math.min(gz0 + TILE, res - 1);
-                        float x0 = (gx0 + 0.5f) * cell + offX, x1 = (gx1 + 0.5f) * cell + offX;
-                        float z0 = (gz0 + 0.5f) * cell + offZ, z1 = (gz1 + 0.5f) * cell + offZ;
+                        int gx0 = tx * TILE, gz0 = tz * TILE;
+                        int gx1 = bl ? gx0 + TILE : Math.min(gx0 + TILE, res - 1);
+                        int gz1 = bl ? gz0 + TILE : Math.min(gz0 + TILE, res - 1);
+                        float sh = bl ? 0f : 0.5f; // smooth vertices sit at cell centers, block columns span the whole cell
+                        float x0 = (gx0 + sh) * cell + offX, x1 = (gx1 + sh) * cell + offX;
+                        float z0 = (gz0 + sh) * cell + offZ, z1 = (gz1 + sh) * cell + offZ;
                         vis = true;
                         if (cull) {
                             if (hole > 0f && x0 > -hole && x1 < hole && z0 > -hole && z1 < hole) vis = false; // inside finer area
@@ -462,6 +618,7 @@ public final class FarRenderer {
                                 float nx = x0 > 0f ? x0 : (x1 < 0f ? -x1 : 0f);
                                 float nz = z0 > 0f ? z0 : (z1 < 0f ? -z1 : 0f);
                                 if (nx * nx + nz * nz > far * far) vis = false; // beyond far distance
+                                if (Math.max(nx, nz) > outer) vis = false;       // beyond this band's outer edge
                             }
                             if (vis && !fi.testAab(x0, minY, z0, x1, maxY, z1)) vis = false; // outside the view
                         }
@@ -469,8 +626,8 @@ public final class FarRenderer {
                     if (vis) {
                         if (run < 0) run = t;
                     } else if (run >= 0) {
-                        GL11.glDrawElements(GL11.GL_TRIANGLES, tileStart[t] - tileStart[run], GL11.GL_UNSIGNED_INT,
-                                (long) tileStart[run] * 4L);
+                        GL11.glDrawElements(GL11.GL_TRIANGLES, ts[t] - ts[run], GL11.GL_UNSIGNED_INT,
+                                (long) ts[run] * 4L);
                         run = -1;
                     }
                 }
@@ -493,6 +650,11 @@ public final class FarRenderer {
     public void delete() {
         if (program != 0) GL20.glDeleteProgram(program);
         if (vao != 0) GL30.glDeleteVertexArrays(vao);
+        if (vaoB != 0) GL30.glDeleteVertexArrays(vaoB);
+        if (vboB != 0) GL15.glDeleteBuffers(vboB);
+        if (eboB != 0) GL15.glDeleteBuffers(eboB);
+        vaoB = vboB = eboB = 0;
+        blockyBuilt = false;
         if (vbo != 0) GL15.glDeleteBuffers(vbo);
         if (ebo != 0) GL15.glDeleteBuffers(ebo);
         program = vao = vbo = ebo = 0;

@@ -12,6 +12,7 @@ public final class FarConfig {
     public static final ForgeConfigSpec.BooleanValue ENABLED;
     public static final ForgeConfigSpec.IntValue FAR_DISTANCE;
     public static final ForgeConfigSpec.IntValue GRID_SIZE;
+    public static final ForgeConfigSpec.IntValue LOD_BASE_RADIUS;
     public static final ForgeConfigSpec.BooleanValue FRUSTUM_CULLING;
     public static final ForgeConfigSpec.IntValue HEIGHT_BIAS;
     public static final ForgeConfigSpec.IntValue FOG_START;
@@ -25,6 +26,8 @@ public final class FarConfig {
     public static final ForgeConfigSpec.IntValue ENTITY_CULL_RANGE;
     public static final ForgeConfigSpec.IntValue ENTITY_CULL_INTERVAL;
     public static final ForgeConfigSpec.BooleanValue FILL_GAPS;
+    public static final ForgeConfigSpec.IntValue BLOCKY_LEVELS;
+    public static final ForgeConfigSpec.BooleanValue DEPTH_COMPRESS;
     public static final ForgeConfigSpec.IntValue SCAN_BUDGET_MS;
     public static final ForgeConfigSpec.IntValue SAVE_READS_PER_SEC;
 
@@ -33,7 +36,10 @@ public final class FarConfig {
         ENABLED = b.comment("Master switch for the far terrain renderer (entity culling has its own switch).")
                 .define("enabled", true);
         FAR_DISTANCE = b.comment("How far the LOD terrain is drawn, in chunks (16 blocks each).")
-                .defineInRange("farDistanceChunks", 160, 32, 512);
+                .defineInRange("lodDistanceChunks", 64, 16, 256);
+        LOD_BASE_RADIUS = b.comment("Radius in blocks of the sharpest LOD band (1-block cells). Every next band doubles the radius "
+                        + "and the cell size: 128 -> 1 block up to 128, 2 blocks up to 256, 4 blocks up to 512, 8 blocks up to 1024.")
+                .defineInRange("lodBaseRadius", 128, 32, 256);
         GRID_SIZE = b.comment("Clipmap texture size per LOD level (rounded to a multiple of 32). Bigger = sharper, more VRAM/CPU.")
                 .defineInRange("gridSize", 512, 128, 512);
         FRUSTUM_CULLING = b.comment("Skip terrain tiles outside the camera view / inside the vanilla area / beyond far distance.")
@@ -63,6 +69,12 @@ public final class FarConfig {
                 .defineInRange("entityCullInterval", 3, 1, 20);
         FILL_GAPS = b.comment("Show LOD terrain wherever vanilla chunks are not built yet (fast flight, teleport, join) instead of empty sky.")
                 .define("fillGaps", true);
+        BLOCKY_LEVELS = b.comment("How many of the nearest LOD levels are drawn as real block columns (flat tops + vertical walls, like normal blocks). "
+                        + "Level 0 = 1 block cells, level 1 = 2 blocks, level 2 = 4 blocks... Further levels stay smooth. 0 = everything smooth.")
+                .defineInRange("blockyLevelCount", 4, 0, 8);
+        DEPTH_COMPRESS = b.comment("Shader packs: squeeze the LOD distance written to the depth buffer into the range the pack still renders "
+                        + "(prevents the pack's fog/blur from erasing distant LOD). Turn off if shadows/fog look wrong.")
+                .define("shaderDepthCompress", true);
         SCAN_BUDGET_MS = b.comment("Max milliseconds per tick the main thread spends scanning loaded chunks into the LOD store.")
                 .defineInRange("scanBudgetMs", 2, 1, 10);
         SAVE_READS_PER_SEC = b.comment("Singleplayer: max chunks per second read from the save for LOD. Lower = less IO competition with chunk loading.")
@@ -72,10 +84,10 @@ public final class FarConfig {
 
     // baked values (safe defaults before the config is loaded)
     public static volatile boolean enabled = true, frustumCulling = true, readSavedChunks = true, diskCache = true,
-            shaderCompat = true, entityCulling = true, fillGaps = true;
-    public static volatile int farDistance = 160, gridSize = 256, heightBias = 2, fogStart = 70,
+            shaderCompat = true, entityCulling = true, fillGaps = true, shaderDepthCompress = true;
+    public static volatile int farDistance = 64, lodBaseRadius = 128, gridSize = 256, heightBias = 2, fogStart = 70,
             vanillaOverlap = 1, samplesPerPass = 4000, uploadRows = 64, entityCullRange = 64, entityCullInterval = 3,
-            scanBudgetMs = 2, saveReadsPerSec = 150;
+            scanBudgetMs = 2, saveReadsPerSec = 150, blockyLevels = 4;
 
     private FarConfig() {}
 
@@ -87,6 +99,7 @@ public final class FarConfig {
         try {
             enabled = ENABLED.get();
             farDistance = FAR_DISTANCE.get();
+            lodBaseRadius = LOD_BASE_RADIUS.get();
             gridSize = GRID_SIZE.get();
             frustumCulling = FRUSTUM_CULLING.get();
             heightBias = HEIGHT_BIAS.get();
@@ -101,6 +114,8 @@ public final class FarConfig {
             entityCullRange = ENTITY_CULL_RANGE.get();
             entityCullInterval = ENTITY_CULL_INTERVAL.get();
             fillGaps = FILL_GAPS.get();
+            blockyLevels = BLOCKY_LEVELS.get();
+            shaderDepthCompress = DEPTH_COMPRESS.get();
             scanBudgetMs = SCAN_BUDGET_MS.get();
             saveReadsPerSec = SAVE_READS_PER_SEC.get();
         } catch (IllegalStateException notLoadedYet) {
@@ -114,15 +129,25 @@ public final class FarConfig {
         return Math.max(128, Math.min(512, r));
     }
 
+    /** Radius (blocks) of the sharpest band, limited so the clipmap window keeps a loading margin around it. */
+    public static int lodBase(int res) {
+        return Math.max(16, Math.min(lodBaseRadius, res / 2 - 32));
+    }
+
     /**
-     * Number of LOD levels. Level i has cells of (1 << i) blocks and covers (res / 2) << i blocks in each
-     * direction from the camera, so we need enough levels to reach the far distance.
+     * Number of LOD levels. Level i has cells of (1 << i) blocks and is drawn up to lodBase << i blocks from the
+     * camera (128 / 256 / 512 / 1024 ...), so we need enough levels to reach the far distance.
      */
     public static int levelCount(int res) {
         long need = farDistance * 16L;
-        long half0 = res / 2L;
+        long base = lodBase(res);
         int l = 1;
-        while (l < 8 && (half0 << (l - 1)) < need) l++;
+        while (l < 8 && (base << (l - 1)) < need) l++;
         return l;
+    }
+
+    /** Outer edge (chebyshev distance in blocks) up to which level li is drawn. The last level reaches the far distance. */
+    public static float lodOuter(int li, int count, int res) {
+        return li >= count - 1 ? 1.0e9f : (float) ((long) lodBase(res) << li);
     }
 }

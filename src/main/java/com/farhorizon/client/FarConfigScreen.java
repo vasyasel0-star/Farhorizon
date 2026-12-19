@@ -28,7 +28,7 @@ public final class FarConfigScreen extends Screen {
         addRenderableWidget(toggle(xl, y, w, "Enabled", FarConfig.ENABLED));
         addRenderableWidget(toggle(xr, y, w, "Frustum culling", FarConfig.FRUSTUM_CULLING));
         y += step;
-        addRenderableWidget(new IntSlider(xl, y, w, "Far distance (chunks)", 32, 512, 16, FarConfig.FAR_DISTANCE));
+        addRenderableWidget(new IntSlider(xl, y, w, "LOD distance (chunks)", 16, 256, 8, FarConfig.FAR_DISTANCE));
         addRenderableWidget(new IntSlider(xr, y, w, "Grid size", 128, 512, 32, FarConfig.GRID_SIZE));
         y += step;
         addRenderableWidget(new IntSlider(xl, y, w, "Fog start %", 0, 95, 5, FarConfig.FOG_START));
@@ -51,6 +51,11 @@ public final class FarConfigScreen extends Screen {
         y += step;
         addRenderableWidget(new IntSlider(xl, y, w, "Scan budget (ms/tick)", 1, 10, 1, FarConfig.SCAN_BUDGET_MS));
         addRenderableWidget(new IntSlider(xr, y, w, "Save reads / sec", 10, 1000, 10, FarConfig.SAVE_READS_PER_SEC));
+        y += step;
+        addRenderableWidget(new IntSlider(xl, y, w, "Blocky LOD levels", 0, 8, 1, FarConfig.BLOCKY_LEVELS));
+        addRenderableWidget(toggle(xr, y, w, "Shader depth compress", FarConfig.DEPTH_COMPRESS));
+        y += step;
+        addRenderableWidget(new IntSlider(xl, y, w, "Sharp band radius (blocks)", 32, 256, 16, FarConfig.LOD_BASE_RADIUS));
 
         addRenderableWidget(Button.builder(CommonComponents.GUI_DONE, b -> onClose())
                 .bounds(this.width / 2 - 100, this.height - 28, 200, 20).build());
