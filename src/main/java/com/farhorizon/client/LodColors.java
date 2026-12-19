@@ -13,32 +13,43 @@ import net.minecraft.tags.BlockTags;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 
 import java.io.InputStream;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Real block colors: the average of the block's actual texture (top or side face), multiplied by the biome tint
  * for grass and leaves. Results are cached per block state. Safe to call from worker threads.
  */
 public final class LodColors {
-    private record K(BlockState state, Direction dir) {}
-
-    private static final ConcurrentHashMap<K, int[]> CACHE = new ConcurrentHashMap<>();
+    // cache indexed by block state id (no per-call key allocation, lock-free reads)
+    private static volatile int[][] UP = new int[0][];
+    private static volatile int[][] SIDE = new int[0][];
 
     private LodColors() {}
 
     /** @return {rgb, tintIndex} */
     private static int[] sample(BlockState st, Direction dir) {
-        K k = new K(st, dir);
-        int[] v = CACHE.get(k);
-        if (v == null) {
-            v = compute(st, dir);
-            CACHE.put(k, v);
+        boolean up = dir == Direction.UP;
+        int id = Block.getId(st);
+        int[][] arr = up ? UP : SIDE;
+        int[] v = id >= 0 && id < arr.length ? arr[id] : null;
+        if (v != null) return v;
+        v = compute(st, dir);
+        if (id < 0) return v;
+        synchronized (LodColors.class) {
+            int[][] a = up ? UP : SIDE;
+            if (id >= a.length) {
+                a = Arrays.copyOf(a, Math.max(id + 1, a.length * 2 + 64));
+                if (up) UP = a;
+                else SIDE = a;
+            }
+            a[id] = v;
         }
         return v;
     }

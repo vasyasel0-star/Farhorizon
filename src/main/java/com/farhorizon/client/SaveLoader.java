@@ -75,7 +75,7 @@ public final class SaveLoader extends Thread {
         int anchorX = Integer.MIN_VALUE, anchorZ = Integer.MIN_VALUE, ring = 0;
         while (!stop) {
             try {
-                if (!FarConfig.enabled || !FarConfig.readSavedChunks || worker.pending.get() > 100_000) {
+                if (!FarConfig.enabled || !FarConfig.readSavedChunks || worker.pending.get() > 40_000) {
                     Thread.sleep(500);
                     continue;
                 }
@@ -159,7 +159,8 @@ public final class SaveLoader extends Thread {
         long[] cols = readChunk(cx, cz);
         doneLevel.put(key, (byte) f);
         if (cols != null && LodWriter.writeChunk(store, cx, cz, cols, f, levels - 1)) worker.invalidateChunk(cx, cz);
-        Thread.sleep(1);
+        // do not flood the integrated server's IO worker: it is shared with real chunk loading
+        Thread.sleep(Math.max(1, 1000 / Math.max(1, FarConfig.saveReadsPerSec)));
     }
 
     /** @return 256 packed columns, or null if the chunk is not in the save / not fully generated / unreadable. */

@@ -31,8 +31,27 @@ import java.nio.IntBuffer;
 public final class FarRenderer {
     private static final int TILE = 32;
 
-    private static final String VERT = """
+    /** Shared by both stages: reads one clipmap cell and rejects texels that belong to another torus lap. */
+    private static final String COMMON = """
             #version 150
+            uniform int uRes;
+            const int WRAP_BIAS = 262144;
+
+            // d = (top rgb, wall rgb, water depth + 256*wrapTagX + 65536*wrapTagZ, height). Returns height -100000 if unknown/stale.
+            vec4 fetchCell(sampler2D s, ivec2 c) {
+                ivec2 cp = c + ivec2(uRes * WRAP_BIAS);
+                ivec2 m = cp % ivec2(uRes);
+                ivec2 w = (cp - m) / ivec2(uRes) - ivec2(WRAP_BIAS);
+                vec4 d = texelFetch(s, m, 0);
+                int tag = int(d.b + 0.5);
+                if (d.a < -50000.0 || ((tag >> 8) & 255) != (w.x & 255) || ((tag >> 16) & 255) != (w.y & 255)) {
+                    return vec4(0.0, 0.0, 0.0, -100000.0);
+                }
+                return vec4(d.r, d.g, float(tag & 255), d.a);
+            }
+            """;
+
+    private static final String VERT = COMMON + """
             in vec2 aGrid;
             uniform mat4 uProj;
             uniform mat4 uView;
@@ -40,7 +59,6 @@ public final class FarRenderer {
             uniform ivec2 uBase;
             uniform vec2 uOffset;
             uniform float uCell;
-            uniform int uRes;
             uniform float uCamY;
             uniform float uBias;
             uniform float uSea;
@@ -50,27 +68,22 @@ public final class FarRenderer {
             out float vKnown;
             out vec3 vRel;
             out vec3 vNormal;
+            out float vViewZ;
             flat out vec2 vCell;
 
-            ivec2 texelOf(ivec2 c) {
-                return c - uRes * ivec2(floor(vec2(c) / float(uRes)));
-            }
-            vec4 cellAt(ivec2 c) {
-                return texelFetch(uData, texelOf(c), 0);
-            }
             vec3 unpackRGB(float f) {
                 int v = int(f + 0.5);
                 return vec3(float((v >> 16) & 255), float((v >> 8) & 255), float(v & 255)) / 255.0;
             }
             void main() {
                 ivec2 c = uBase + ivec2(aGrid);
-                vec4 d = cellAt(c);
+                vec4 d = fetchCell(uData, c);
                 float known = d.a > -50000.0 ? 1.0 : 0.0;
                 float h = known > 0.5 ? d.a : uSea;
-                float hl = cellAt(c + ivec2(-1, 0)).a;
-                float hr = cellAt(c + ivec2(1, 0)).a;
-                float hd = cellAt(c + ivec2(0, -1)).a;
-                float hu = cellAt(c + ivec2(0, 1)).a;
+                float hl = fetchCell(uData, c + ivec2(-1, 0)).a;
+                float hr = fetchCell(uData, c + ivec2(1, 0)).a;
+                float hd = fetchCell(uData, c + ivec2(0, -1)).a;
+                float hu = fetchCell(uData, c + ivec2(0, 1)).a;
                 if (hl < -50000.0) hl = h;
                 if (hr < -50000.0) hr = h;
                 if (hd < -50000.0) hd = h;
@@ -85,51 +98,94 @@ public final class FarRenderer {
                 vWater = known > 0.5 ? d.b : 0.0;
                 vKnown = known;
                 vCell = vec2(c);
-                gl_Position = uProj * (uView * vec4(rel, 1.0));
+                vec4 vp = uView * vec4(rel, 1.0);
+                vViewZ = vp.z;
+                gl_Position = uProj * vp;
             }
             """;
 
-    private static final String FRAG = """
-            #version 150
+    private static final String FRAG = COMMON + """
             in vec3 vColor;
             in vec3 vSide;
             in float vWater;
             in float vKnown;
             in vec3 vRel;
             in vec3 vNormal;
+            in float vViewZ;
             flat in vec2 vCell;
-            uniform float uHole;
             uniform float uFogStart;
             uniform float uFogEnd;
             uniform vec3 uFogColor;
             uniform float uLight;
             uniform float uNoise;
+            // finer level (fallback): this level is only drawn where the finer one has no data
+            uniform sampler2D uFine;
+            uniform int uHasFine;
+            uniform ivec2 uFineBase;
+            uniform vec2 uFineOffset;
+            uniform float uFineCell;
+            // chunks already covered by vanilla terrain
+            uniform sampler2D uMask;
+            uniform int uUseMask;
+            uniform ivec2 uCamChunk;
+            uniform vec2 uCamFrac;
+            uniform int uMaskR;
+            // depth compatible with the vanilla / shader pack projection
+            uniform int uDepthMode;
+            uniform float uDepthK;
+            uniform float uDepthN;
+            uniform float uDepthZ0;
+            uniform float uDepthD0;
             out vec4 fragColor;
 
             float hash(vec2 p) {
                 return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);
             }
+            float lodDepth(float z) {
+                if (z <= uDepthZ0) return uDepthK * (1.0 - uDepthN / z);
+                return 1.0 - (1.0 - uDepthD0) * uDepthZ0 / z; // beyond the vanilla far plane: squeezed in below 1.0
+            }
             void main() {
+                // derivatives first, before any discard
+                vec3 fn = normalize(cross(dFdx(vRel), dFdy(vRel)));
+                if (fn.y < 0.0) fn = -fn;
+
                 if (vKnown < 0.999) discard;
-                if (max(abs(vRel.x), abs(vRel.z)) < uHole) discard;
                 float dist = length(vRel);
                 if (dist > uFogEnd) discard;
 
-                // face normal from screen derivatives: steep faces (cliffs, building walls) use the wall color
-                vec3 fn = normalize(cross(dFdx(vRel), dFdy(vRel)));
-                if (fn.y < 0.0) fn = -fn;
+                if (uUseMask == 1) {
+                    ivec2 ci = ivec2(floor((vRel.xz + uCamFrac) / 16.0));
+                    if (abs(ci.x) <= uMaskR && abs(ci.y) <= uMaskR) {
+                        ivec2 a = (uCamChunk + ci) & ivec2(127);
+                        if (texelFetch(uMask, a, 0).r > 0.5) discard;
+                    }
+                }
+                if (uHasFine == 1) {
+                    ivec2 q = ivec2(floor((vRel.xz - uFineOffset) / uFineCell - 0.5));
+                    if (q.x >= 0 && q.y >= 0 && q.x < uRes - 1 && q.y < uRes - 1) {
+                        ivec2 c0 = uFineBase + q;
+                        if (fetchCell(uFine, c0).a > -50000.0
+                                && fetchCell(uFine, c0 + ivec2(1, 0)).a > -50000.0
+                                && fetchCell(uFine, c0 + ivec2(0, 1)).a > -50000.0
+                                && fetchCell(uFine, c0 + ivec2(1, 1)).a > -50000.0) discard;
+                    }
+                }
+
+                // steep faces (cliffs, building walls) use the wall color
                 float steep = 1.0 - smoothstep(0.35, 0.75, fn.y);
                 vec3 base = mix(vColor, vSide, steep);
                 vec3 n = normalize(mix(normalize(vNormal), fn, steep));
 
                 float diff = 0.55 + 0.45 * max(dot(n, normalize(vec3(0.4, 0.8, 0.3))), 0.0);
-                float grain = 1.0 + (hash(vCell) - 0.5) * uNoise; // per-block variation, like texture noise
+                float grain = 1.0 + (hash(vCell) - 0.5) * uNoise;
                 vec3 col = base * grain * diff * uLight;
                 if (vWater > 0.5) {
                     col *= mix(1.0, 0.45, 1.0 - exp(-vWater * 0.07)); // deeper water is darker
                 }
                 float f = smoothstep(uFogStart, uFogEnd, dist);
                 fragColor = vec4(mix(col, uFogColor, f), 1.0);
+                gl_FragDepth = uDepthMode == 1 ? clamp(lodDepth(-vViewZ), 0.0, 1.0) : gl_FragCoord.z;
             }
             """;
 
@@ -138,9 +194,17 @@ public final class FarRenderer {
     private int[] tileStart;
     private boolean ok;
 
-    private int uProj, uView, uData, uBase, uOffset, uCell, uRes, uCamY, uBias, uSea,
-            uHole, uFogStart, uFogEnd, uFogColor, uLight, uNoise;
+    private final java.util.HashMap<String, Integer> uni = new java.util.HashMap<>();
     private final FloatBuffer mat = BufferUtils.createFloatBuffer(16);
+
+    private int u(String name) {
+        Integer v = uni.get(name);
+        if (v == null) {
+            v = GL20.glGetUniformLocation(program, name);
+            uni.put(name, v);
+        }
+        return v;
+    }
 
     public FarRenderer(int res) {
         this.res = res;
@@ -185,22 +249,6 @@ public final class FarRenderer {
         }
         GL20.glDeleteShader(vs);
         GL20.glDeleteShader(fs);
-        uProj = GL20.glGetUniformLocation(program, "uProj");
-        uView = GL20.glGetUniformLocation(program, "uView");
-        uData = GL20.glGetUniformLocation(program, "uData");
-        uBase = GL20.glGetUniformLocation(program, "uBase");
-        uOffset = GL20.glGetUniformLocation(program, "uOffset");
-        uCell = GL20.glGetUniformLocation(program, "uCell");
-        uRes = GL20.glGetUniformLocation(program, "uRes");
-        uCamY = GL20.glGetUniformLocation(program, "uCamY");
-        uBias = GL20.glGetUniformLocation(program, "uBias");
-        uSea = GL20.glGetUniformLocation(program, "uSea");
-        uHole = GL20.glGetUniformLocation(program, "uHole");
-        uFogStart = GL20.glGetUniformLocation(program, "uFogStart");
-        uFogEnd = GL20.glGetUniformLocation(program, "uFogEnd");
-        uFogColor = GL20.glGetUniformLocation(program, "uFogColor");
-        uLight = GL20.glGetUniformLocation(program, "uLight");
-        uNoise = GL20.glGetUniformLocation(program, "uNoise");
     }
 
     private void buildMesh() {
@@ -253,22 +301,43 @@ public final class FarRenderer {
         GL20.glUniformMatrix4fv(loc, false, mat);
     }
 
+    private static boolean maskCovers(CoverMask m, double camX, double camZ, float x0, float x1, float z0, float z1) {
+        int cx0 = (int) Math.floor((camX + x0) / 16.0), cx1 = (int) Math.floor((camX + x1) / 16.0);
+        int cz0 = (int) Math.floor((camZ + z0) / 16.0), cz1 = (int) Math.floor((camZ + z1) / 16.0);
+        if ((long) (cx1 - cx0 + 1) * (cz1 - cz0 + 1) > 100L) return false;
+        for (int cz = cz0; cz <= cz1; cz++) {
+            for (int cx = cx0; cx <= cx1; cx++) {
+                if (!m.covered(cx, cz)) return false;
+            }
+        }
+        return true;
+    }
+
     public void draw(FarSession s, Matrix4f viewIn, Matrix4f projIn, Camera cam, float partialTick) {
         if (!ok) return;
         Minecraft mc = Minecraft.getInstance();
         ClientLevel level = s.level;
+        CoverMask mask = s.mask;
         Vec3 cp = cam.getPosition();
         double camX = cp.x, camY = cp.y, camZ = cp.z;
         int rd = mc.options.getEffectiveRenderDistance();
         float far = FarConfig.farDistance * 16f;
 
-        // Vanilla's far plane is only ~4x render distance, so build our own projection with the same FOV/aspect
-        // and the same near plane (0.05) - keeping near equal keeps depth comparable with vanilla geometry.
         float m11 = projIn.m11(), m00 = projIn.m00();
         if (!(m11 > 0f) || !(m00 > 0f)) return;
         float fovY = 2f * (float) Math.atan(1.0 / m11);
         float aspect = m11 / m00;
-        Matrix4f proj = new Matrix4f().setPerspective(fovY, aspect, 0.05f, far * 1.5f + 512f);
+
+        // Depth: vanilla / shader-pack code reconstructs positions from the depth buffer with the VANILLA projection.
+        // We rasterise with our own (much farther) projection but WRITE depth as the vanilla projection would,
+        // so fog, shadows, TAA reprojection etc. in a shader pack see correct distances for the LOD.
+        float pm22 = projIn.m22(), pm32 = projIn.m32();
+        float vn = pm32 / (pm22 - 1f), vf = pm32 / (pm22 + 1f);
+        boolean depthOk = vn > 0f && vn < 2f && vf > vn * 10f && vf < 100000f;
+        float near = depthOk ? vn : 0.05f;
+        Matrix4f proj = new Matrix4f().setPerspective(fovY, aspect, near, far * 1.5f + 512f);
+        // keep the sub-pixel TAA jitter of the original projection, otherwise the LOD shimmers/smears against the world
+        proj.m20(projIn.m20()).m21(projIn.m21()).m30(projIn.m30()).m31(projIn.m31());
         Matrix4f view = new Matrix4f(viewIn).setTranslation(0f, 0f, 0f); // rotation only, we work camera-relative
         FrustumIntersection fi = new FrustumIntersection(new Matrix4f(proj).mul(view));
 
@@ -281,9 +350,6 @@ public final class FarRenderer {
         float maxY = level.getMaxBuildHeight() + 64f - (float) camY;
         boolean cull = FarConfig.frustumCulling;
 
-        // Shader pack active (Oculus/Iris): we are drawing into the pack's G-buffer. Write only the first colour
-        // attachment (colortex0) and leave the others untouched; skip entirely if nothing is drawn to colour
-        // (depth-only passes such as the shadow map).
         int[] prevDraw = null;
         if (ShaderCompat.packInUse()) {
             int n = Math.max(1, Math.min(8, GL11.glGetInteger(GL20.GL_MAX_DRAW_BUFFERS)));
@@ -295,85 +361,133 @@ public final class FarRenderer {
         }
 
         int prevProgram = GL11.glGetInteger(GL20.GL_CURRENT_PROGRAM);
+        GlStateManager._activeTexture(GL13.GL_TEXTURE1);
+        int prevTex1 = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
+        GlStateManager._bindTexture(mask.texId());
+        GlStateManager._activeTexture(GL13.GL_TEXTURE2);
+        int prevTex2 = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
+        GlStateManager._activeTexture(GL13.GL_TEXTURE0);
+
         RenderSystem.enableDepthTest();
         RenderSystem.depthFunc(GL11.GL_LEQUAL);
         RenderSystem.depthMask(true);
         RenderSystem.disableBlend();
         RenderSystem.disableCull();
 
-        GL20.glUseProgram(program);
-        GL30.glBindVertexArray(vao);
-        GlStateManager._activeTexture(GL13.GL_TEXTURE0);
-        GL20.glUniform1i(uData, 0);
-        setMat(uProj, proj);
-        setMat(uView, view);
-        GL20.glUniform1i(uRes, res);
-        GL20.glUniform1f(uCamY, (float) camY);
-        GL20.glUniform1f(uSea, level.getSeaLevel());
-        GL20.glUniform1f(uFogStart, fogStart);
-        GL20.glUniform1f(uFogEnd, far);
-        GL20.glUniform3f(uFogColor, fc[0], fc[1], fc[2]);
-        GL20.glUniform1f(uLight, light);
+        try {
+            GL20.glUseProgram(program);
+            GL30.glBindVertexArray(vao);
+            GL20.glUniform1i(u("uData"), 0);
+            GL20.glUniform1i(u("uMask"), 1);
+            GL20.glUniform1i(u("uFine"), 2);
+            setMat(u("uProj"), proj);
+            setMat(u("uView"), view);
+            GL20.glUniform1i(u("uRes"), res);
+            GL20.glUniform1f(u("uCamY"), (float) camY);
+            GL20.glUniform1f(u("uSea"), level.getSeaLevel());
+            GL20.glUniform1f(u("uFogStart"), fogStart);
+            GL20.glUniform1f(u("uFogEnd"), far);
+            GL20.glUniform3f(u("uFogColor"), fc[0], fc[1], fc[2]);
+            GL20.glUniform1f(u("uLight"), light);
 
-        int tiles = res / TILE;
-        int total = tiles * tiles;
+            GL20.glUniform1i(u("uDepthMode"), depthOk ? 1 : 0);
+            if (depthOk) {
+                double k = vf / (double) (vf - vn);
+                double z0 = 0.99 * vf;
+                GL20.glUniform1f(u("uDepthK"), (float) k);
+                GL20.glUniform1f(u("uDepthN"), vn);
+                GL20.glUniform1f(u("uDepthZ0"), (float) z0);
+                GL20.glUniform1f(u("uDepthD0"), (float) (k * (1.0 - vn / z0)));
+            }
 
-        for (int li = 0; li < s.levels.length; li++) {
-            ClipLevel L = s.levels[li];
-            int cell = L.cell;
-            long baseX = Math.floorDiv((long) Math.floor(camX), (long) cell) - res / 2;
-            long baseZ = Math.floorDiv((long) Math.floor(camZ), (long) cell) - res / 2;
-            float offX = (float) (baseX * (double) cell - camX);
-            float offZ = (float) (baseZ * (double) cell - camZ);
-            float hole = li == 0
-                    ? Math.max(0f, (rd - FarConfig.vanillaOverlap) * 16f)
-                    : (res / 2f - 3f) * (cell / 2f); // finer level covers (res/2 - 1) of its cells around the camera
-            if (hole >= far) continue; // this level lies entirely inside the finer one / beyond nothing to show
+            int camCx = (int) Math.floor(camX / 16.0), camCz = (int) Math.floor(camZ / 16.0);
+            boolean useMask = mask.trusted() >= 0;
+            GL20.glUniform1i(u("uUseMask"), useMask ? 1 : 0);
+            GL20.glUniform2i(u("uCamChunk"), camCx, camCz);
+            GL20.glUniform2f(u("uCamFrac"), (float) (camX - camCx * 16.0), (float) (camZ - camCz * 16.0));
+            GL20.glUniform1i(u("uMaskR"), Math.max(0, mask.trusted()));
 
-            GlStateManager._bindTexture(L.texId);
-            GL20.glUniform2i(uBase, (int) baseX, (int) baseZ);
-            GL20.glUniform2f(uOffset, offX, offZ);
-            GL20.glUniform1f(uCell, cell);
-            GL20.glUniform1f(uBias, FarConfig.heightBias * (float) (1 << li));
-            GL20.glUniform1f(uHole, hole);
-            GL20.glUniform1f(uNoise, li < 2 ? 0.10f : 0.05f);
+            int tiles = res / TILE;
+            int total = tiles * tiles;
+            int nl = s.levels.length;
+            long[] bx = new long[nl], bz = new long[nl];
+            float[] ox = new float[nl], oz = new float[nl];
+            for (int li = 0; li < nl; li++) {
+                int cell = s.levels[li].cell;
+                bx[li] = Math.floorDiv((long) Math.floor(camX), (long) cell) - res / 2;
+                bz[li] = Math.floorDiv((long) Math.floor(camZ), (long) cell) - res / 2;
+                ox[li] = (float) (bx[li] * (double) cell - camX);
+                oz[li] = (float) (bz[li] * (double) cell - camZ);
+            }
 
-            int run = -1;
-            for (int t = 0; t <= total; t++) {
-                boolean vis = false;
-                if (t < total) {
-                    int tx = t % tiles, tz = t / tiles;
-                    int gx0 = tx * TILE, gx1 = Math.min(gx0 + TILE, res - 1);
-                    int gz0 = tz * TILE, gz1 = Math.min(gz0 + TILE, res - 1);
-                    float x0 = (gx0 + 0.5f) * cell + offX, x1 = (gx1 + 0.5f) * cell + offX;
-                    float z0 = (gz0 + 0.5f) * cell + offZ, z1 = (gz1 + 0.5f) * cell + offZ;
-                    vis = true;
-                    if (cull) {
-                        if (hole > 0f && x0 > -hole && x1 < hole && z0 > -hole && z1 < hole) vis = false; // inside finer area
-                        if (vis) {
-                            float nx = x0 > 0f ? x0 : (x1 < 0f ? -x1 : 0f);
-                            float nz = z0 > 0f ? z0 : (z1 < 0f ? -z1 : 0f);
-                            if (nx * nx + nz * nz > far * far) vis = false; // beyond far distance
+            for (int li = 0; li < nl; li++) {
+                ClipLevel L = s.levels[li];
+                int cell = L.cell;
+                float offX = ox[li], offZ = oz[li];
+                // Coarse levels are culled only where the finer level reliably has data (its inner ~75%);
+                // the outer ring stays drawn as a fallback and the shader discards it wherever the finer level is known.
+                float hole = li == 0 ? 0f : (res / 2f - res / 8f) * (cell / 2f);
+
+                GlStateManager._activeTexture(GL13.GL_TEXTURE2);
+                GlStateManager._bindTexture(s.levels[Math.max(0, li - 1)].texId);
+                GlStateManager._activeTexture(GL13.GL_TEXTURE0);
+                GlStateManager._bindTexture(L.texId);
+
+                GL20.glUniform2i(u("uBase"), (int) bx[li], (int) bz[li]);
+                GL20.glUniform2f(u("uOffset"), offX, offZ);
+                GL20.glUniform1f(u("uCell"), cell);
+                GL20.glUniform1f(u("uBias"), FarConfig.heightBias * (float) (1 << li));
+                GL20.glUniform1f(u("uNoise"), li < 2 ? 0.10f : 0.05f);
+                GL20.glUniform1i(u("uHasFine"), li > 0 ? 1 : 0);
+                if (li > 0) {
+                    GL20.glUniform2i(u("uFineBase"), (int) bx[li - 1], (int) bz[li - 1]);
+                    GL20.glUniform2f(u("uFineOffset"), ox[li - 1], oz[li - 1]);
+                    GL20.glUniform1f(u("uFineCell"), cell / 2f);
+                }
+
+                int run = -1;
+                for (int t = 0; t <= total; t++) {
+                    boolean vis = false;
+                    if (t < total) {
+                        int tx = t % tiles, tz = t / tiles;
+                        int gx0 = tx * TILE, gx1 = Math.min(gx0 + TILE, res - 1);
+                        int gz0 = tz * TILE, gz1 = Math.min(gz0 + TILE, res - 1);
+                        float x0 = (gx0 + 0.5f) * cell + offX, x1 = (gx1 + 0.5f) * cell + offX;
+                        float z0 = (gz0 + 0.5f) * cell + offZ, z1 = (gz1 + 0.5f) * cell + offZ;
+                        vis = true;
+                        if (cull) {
+                            if (hole > 0f && x0 > -hole && x1 < hole && z0 > -hole && z1 < hole) vis = false; // inside finer area
+                            if (vis && useMask && li <= 2 && maskCovers(mask, camX, camZ, x0, x1, z0, z1)) vis = false; // vanilla covers it
+                            if (vis) {
+                                float nx = x0 > 0f ? x0 : (x1 < 0f ? -x1 : 0f);
+                                float nz = z0 > 0f ? z0 : (z1 < 0f ? -z1 : 0f);
+                                if (nx * nx + nz * nz > far * far) vis = false; // beyond far distance
+                            }
+                            if (vis && !fi.testAab(x0, minY, z0, x1, maxY, z1)) vis = false; // outside the view
                         }
-                        if (vis && !fi.testAab(x0, minY, z0, x1, maxY, z1)) vis = false; // outside the view
+                    }
+                    if (vis) {
+                        if (run < 0) run = t;
+                    } else if (run >= 0) {
+                        GL11.glDrawElements(GL11.GL_TRIANGLES, tileStart[t] - tileStart[run], GL11.GL_UNSIGNED_INT,
+                                (long) tileStart[run] * 4L);
+                        run = -1;
                     }
                 }
-                if (vis) {
-                    if (run < 0) run = t;
-                } else if (run >= 0) {
-                    GL11.glDrawElements(GL11.GL_TRIANGLES, tileStart[t] - tileStart[run], GL11.GL_UNSIGNED_INT,
-                            (long) tileStart[run] * 4L);
-                    run = -1;
-                }
             }
+        } finally {
+            GL30.glBindVertexArray(0);
+            GL20.glUseProgram(prevProgram);
+            GlStateManager._activeTexture(GL13.GL_TEXTURE2);
+            GlStateManager._bindTexture(prevTex2);
+            GlStateManager._activeTexture(GL13.GL_TEXTURE1);
+            GlStateManager._bindTexture(prevTex1);
+            GlStateManager._activeTexture(GL13.GL_TEXTURE0);
+            if (prevDraw != null) GL20.glDrawBuffers(prevDraw);
+            VertexBuffer.unbind();
+            RenderSystem.enableCull();
+            RenderSystem.depthFunc(GL11.GL_LEQUAL);
         }
-
-        GL30.glBindVertexArray(0);
-        GL20.glUseProgram(prevProgram);
-        if (prevDraw != null) GL20.glDrawBuffers(prevDraw);
-        VertexBuffer.unbind();
-        RenderSystem.enableCull();
-        RenderSystem.depthFunc(GL11.GL_LEQUAL);
     }
 
     public void delete() {

@@ -47,6 +47,10 @@ public final class FarConfigScreen extends Screen {
         addRenderableWidget(new IntSlider(xr, y, w, "Entity cull range", 16, 128, 8, FarConfig.ENTITY_CULL_RANGE));
         y += step;
         addRenderableWidget(new IntSlider(xl, y, w, "Entity recheck (ticks)", 1, 20, 1, FarConfig.ENTITY_CULL_INTERVAL));
+        addRenderableWidget(toggle(xr, y, w, "Fill gaps with LOD", FarConfig.FILL_GAPS));
+        y += step;
+        addRenderableWidget(new IntSlider(xl, y, w, "Scan budget (ms/tick)", 1, 10, 1, FarConfig.SCAN_BUDGET_MS));
+        addRenderableWidget(new IntSlider(xr, y, w, "Save reads / sec", 10, 1000, 10, FarConfig.SAVE_READS_PER_SEC));
 
         addRenderableWidget(Button.builder(CommonComponents.GUI_DONE, b -> onClose())
                 .bounds(this.width / 2 - 100, this.height - 28, 200, 20).build());

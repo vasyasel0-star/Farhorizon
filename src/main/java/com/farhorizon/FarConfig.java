@@ -24,6 +24,9 @@ public final class FarConfig {
     public static final ForgeConfigSpec.BooleanValue ENTITY_CULLING;
     public static final ForgeConfigSpec.IntValue ENTITY_CULL_RANGE;
     public static final ForgeConfigSpec.IntValue ENTITY_CULL_INTERVAL;
+    public static final ForgeConfigSpec.BooleanValue FILL_GAPS;
+    public static final ForgeConfigSpec.IntValue SCAN_BUDGET_MS;
+    public static final ForgeConfigSpec.IntValue SAVE_READS_PER_SEC;
 
     static {
         ForgeConfigSpec.Builder b = new ForgeConfigSpec.Builder();
@@ -47,8 +50,8 @@ public final class FarConfig {
                 .define("diskCache", true);
         SAMPLES_PER_PASS = b.comment("Terrain samples computed per 25 ms worker pass. Lower = less CPU, slower fill of the horizon.")
                 .defineInRange("samplesPerPass", 4000, 500, 40000);
-        UPLOAD_ROWS = b.comment("Max texture rows uploaded to the GPU per level per frame.")
-                .defineInRange("uploadRowsPerFrame", 48, 8, 256);
+        UPLOAD_ROWS = b.comment("GPU upload budget per frame: this many rows-worth of texels per level (strips are uploaded as small rectangles).")
+                .defineInRange("uploadRowsPerFrame", 64, 8, 256);
         SHADER_COMPAT = b.comment("Draw the far terrain while a shader pack (Oculus/Iris) is active, into the pack's G-buffer.",
                         "The look depends on the pack. If it looks wrong, turn this off: far terrain is then disabled while a pack is on.")
                 .define("shaderCompat", true);
@@ -58,14 +61,21 @@ public final class FarConfig {
                 .defineInRange("entityCullRange", 64, 16, 128);
         ENTITY_CULL_INTERVAL = b.comment("How often (ticks) an entity's visibility is re-checked. Lower = less pop-in, more CPU.")
                 .defineInRange("entityCullInterval", 3, 1, 20);
+        FILL_GAPS = b.comment("Show LOD terrain wherever vanilla chunks are not built yet (fast flight, teleport, join) instead of empty sky.")
+                .define("fillGaps", true);
+        SCAN_BUDGET_MS = b.comment("Max milliseconds per tick the main thread spends scanning loaded chunks into the LOD store.")
+                .defineInRange("scanBudgetMs", 2, 1, 10);
+        SAVE_READS_PER_SEC = b.comment("Singleplayer: max chunks per second read from the save for LOD. Lower = less IO competition with chunk loading.")
+                .defineInRange("saveReadsPerSec", 150, 10, 1000);
         SPEC = b.build();
     }
 
     // baked values (safe defaults before the config is loaded)
     public static volatile boolean enabled = true, frustumCulling = true, readSavedChunks = true, diskCache = true,
-            shaderCompat = true, entityCulling = true;
+            shaderCompat = true, entityCulling = true, fillGaps = true;
     public static volatile int farDistance = 160, gridSize = 256, heightBias = 2, fogStart = 70,
-            vanillaOverlap = 1, samplesPerPass = 4000, uploadRows = 48, entityCullRange = 64, entityCullInterval = 3;
+            vanillaOverlap = 1, samplesPerPass = 4000, uploadRows = 64, entityCullRange = 64, entityCullInterval = 3,
+            scanBudgetMs = 2, saveReadsPerSec = 150;
 
     private FarConfig() {}
 
@@ -90,6 +100,9 @@ public final class FarConfig {
             entityCulling = ENTITY_CULLING.get();
             entityCullRange = ENTITY_CULL_RANGE.get();
             entityCullInterval = ENTITY_CULL_INTERVAL.get();
+            fillGaps = FILL_GAPS.get();
+            scanBudgetMs = SCAN_BUDGET_MS.get();
+            saveReadsPerSec = SAVE_READS_PER_SEC.get();
         } catch (IllegalStateException notLoadedYet) {
             // keep defaults
         }

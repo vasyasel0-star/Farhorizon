@@ -71,6 +71,37 @@ public final class ColumnStore {
         return (((r << 3) | (r >> 2)) << 16) | (((g << 3) | (g >> 2)) << 8) | ((b << 3) | (b >> 2));
     }
 
+    /** Per-thread reader with a one-region cache: no key allocation and no map lookup for neighbouring cells. */
+    public static final class Reader {
+        private final ColumnStore store;
+        private int lvl = Integer.MIN_VALUE, rx, rz;
+        private Region reg;
+
+        private Reader(ColumnStore store) {
+            this.store = store;
+        }
+
+        public long get(int level, int cx, int cz) {
+            int x = cx >> 6, z = cz >> 6;
+            if (reg == null || level != lvl || x != rx || z != rz) {
+                reg = store.region(level, x, z);
+                lvl = level;
+                rx = x;
+                rz = z;
+            }
+            return reg.data[((cz & 63) << 6) | (cx & 63)];
+        }
+
+        /** Must be called after regions may have been evicted. */
+        public void reset() {
+            reg = null;
+        }
+    }
+
+    public Reader reader() {
+        return new Reader(this);
+    }
+
     private Region region(int level, int rx, int rz) {
         return regions.computeIfAbsent(new RKey(level, rx, rz), k -> load(k));
     }

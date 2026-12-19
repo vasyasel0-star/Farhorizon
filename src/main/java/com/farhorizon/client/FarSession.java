@@ -25,11 +25,12 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 
 /** Everything that belongs to one client level: store, worker thread, GPU levels and renderer. */
 public final class FarSession {
-    private static final int CHUNKS_PER_TICK = 3;
+    private static final int CHUNKS_PER_TICK = 1;
 
     public final ClientLevel level;
     public final ClipLevel[] levels;
     public final ColumnStore store;
+    public final CoverMask mask;
     public final TerrainWorker worker;
     private final FarRenderer renderer;
     private final SaveLoader loader;
@@ -37,12 +38,14 @@ public final class FarSession {
     private final int res, levelCount;
     private final boolean diskOn = FarConfig.diskCache, loaderOn = FarConfig.readSavedChunks;
 
+    private int tickCount;
     private long[] sweepOrder;
     private int sweepRadius = -1, sweepCursor;
 
     private FarSession(ClientLevel level, int res, int levelCount, ColumnStore store, TerrainWorker worker,
-                       ClipLevel[] levels, FarRenderer renderer, SaveLoader loader) {
+                       ClipLevel[] levels, FarRenderer renderer, SaveLoader loader, CoverMask mask) {
         this.level = level;
+        this.mask = mask;
         this.res = res;
         this.levelCount = levelCount;
         this.store = store;
@@ -66,6 +69,7 @@ public final class FarSession {
         ClipLevel[] levels = new ClipLevel[count];
         for (int i = 0; i < count; i++) levels[i] = new ClipLevel(i, res);
         FarRenderer renderer = new FarRenderer(res);
+        CoverMask mask = new CoverMask();
 
         TerrainWorker worker = new TerrainWorker(store, count, res);
         if (mc.player != null) {
@@ -89,7 +93,7 @@ public final class FarSession {
         }
         FarHorizon.LOGGER.info("Far Horizon: session started (levels={}, grid={}, far={} chunks, saveLoader={}, cache={})",
                 count, res, FarConfig.farDistance, loader != null, dir);
-        return new FarSession(level, res, count, store, worker, levels, renderer, loader);
+        return new FarSession(level, res, count, store, worker, levels, renderer, loader, mask);
     }
 
     private static String worldId(Minecraft mc) {
@@ -115,14 +119,24 @@ public final class FarSession {
 
     public void tick(Minecraft mc) {
         if (mc.player == null) return;
+        tickCount++;
         worker.camX = mc.player.getX();
         worker.camZ = mc.player.getZ();
-        for (int n = 0; n < 8; n++) {
+
+        // Scan loaded chunks into the LOD store with a TIME budget (not a count), so a burst of chunk loads while
+        // flying fast can never stall the client tick.
+        long deadline = System.nanoTime() + FarConfig.scanBudgetMs * 1_000_000L;
+        do {
             LevelChunk q = scanQueue.poll();
             if (q == null) break;
             ChunkScanner.scan(level, q, store, worker, levelCount);
-        }
-        sweep(mc);
+        } while (System.nanoTime() < deadline);
+        if (scanQueue.isEmpty() && System.nanoTime() < deadline) sweep(mc);
+
+        int rd = mc.options.getEffectiveRenderDistance();
+        int limit = Math.min(rd - FarConfig.vanillaOverlap - 1, CoverMask.S / 2 - 2);
+        ChunkPos pc = mc.player.chunkPosition();
+        mask.update(level, pc.x, pc.z, limit, FarConfig.fillGaps ? 25 : 0, tickCount);
     }
 
     /** Chunk load/unload events queue the chunk here; a few are scanned per tick to avoid hitches. */
@@ -168,12 +182,22 @@ public final class FarSession {
             worker.camX = p.x;
             worker.camZ = p.z;
 
-            TerrainWorker.Update u;
-            while ((u = worker.out.poll()) != null) {
-                worker.pending.decrementAndGet();
-                levels[u.level()].apply(u);
+            // apply worker results with a time budget; the rest simply waits for the next frame
+            long deadline = System.nanoTime() + 1_500_000L;
+            TerrainWorker.Batch bt;
+            while (System.nanoTime() < deadline && (bt = worker.out.poll()) != null) {
+                for (int i = 0, o = 0; i < bt.n; i++, o += 4) {
+                    levels[bt.lvl[i]].set(bt.idx[i], bt.v[o], bt.v[o + 1], bt.v[o + 2], bt.v[o + 3]);
+                }
+                worker.pending.addAndGet(-bt.n);
             }
-            for (ClipLevel l : levels) l.upload(FarConfig.uploadRows);
+            // nearest (finest) levels get the upload budget first
+            int texels = FarConfig.uploadRows * res * 2;
+            for (ClipLevel l : levels) {
+                if (texels <= 0) break;
+                texels -= l.upload(texels);
+            }
+            mask.upload();
 
             if (renderer.isOk()) renderer.draw(this, view, proj, cam, partialTick);
         } finally {
@@ -191,6 +215,7 @@ public final class FarSession {
         worker.shutdown();
         store.flushDirty();
         for (ClipLevel l : levels) l.delete();
+        mask.delete();
         renderer.delete();
         FarHorizon.LOGGER.info("Far Horizon: session closed");
     }

@@ -9,35 +9,58 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Background thread that keeps the toroidal clipmap textures filled. Per LOD level it walks the cells around the
- * camera nearest-first and, for every cell that is not up to date, looks the terrain up in the ColumnStore
- * and queues a texel update for the render thread.
- * No GL calls here.
+ * Background thread that keeps the toroidal clipmap textures filled. No GL calls here.
+ *
+ * Differences to the first version:
+ *  - results travel in big primitive batches (no object per texel, far less GC and queue overhead);
+ *  - a level is only scanned when its window moved (or a previous scan hit its budget), idle passes cost ~nothing;
+ *  - chunk invalidations refresh the affected cells directly instead of forcing a full re-scan;
+ *  - every texel carries a "wrap tag" (which torus lap it belongs to) in its blue channel, so the shader can tell
+ *    stale data from a previous camera position apart from real data and never shows it.
  */
 public final class TerrainWorker extends Thread {
     public static final float UNKNOWN = -100000f;
+    public static final int BATCH = 4096;
 
-    public record Update(int level, int idx, float r, float g, float b, float h) {}
+    public static final class Batch {
+        public final int[] lvl = new int[BATCH];
+        public final int[] idx = new int[BATCH];
+        public final float[] v = new float[BATCH * 4];
+        public int n;
+    }
 
-    public final ConcurrentLinkedQueue<Update> out = new ConcurrentLinkedQueue<>();
+    public final ConcurrentLinkedQueue<Batch> out = new ConcurrentLinkedQueue<>();
+    /** Number of texel updates queued but not yet applied by the render thread. */
     public final AtomicInteger pending = new AtomicInteger();
     public volatile double camX, camZ;
 
     private final ConcurrentLinkedQueue<Long> invalid = new ConcurrentLinkedQueue<>();
     private final ColumnStore store;
+    private final ColumnStore.Reader rd;
     private final int levels, res;
     private final long[][] owner;
+    private final long[] curBaseX, curBaseZ, lastBaseX, lastBaseZ;
+    private final boolean[] need;
     private final int[] order;
     private volatile boolean stop;
+    private Batch cur = new Batch();
 
     public TerrainWorker(ColumnStore store, int levels, int res) {
         super("FarHorizon-Worker");
         setDaemon(true);
         this.store = store;
+        this.rd = store.reader();
         this.levels = levels;
         this.res = res;
         this.owner = new long[levels][res * res];
         for (long[] o : owner) Arrays.fill(o, Long.MIN_VALUE);
+        this.curBaseX = new long[levels];
+        this.curBaseZ = new long[levels];
+        this.lastBaseX = new long[levels];
+        this.lastBaseZ = new long[levels];
+        this.need = new boolean[levels];
+        Arrays.fill(need, true);
+        Arrays.fill(lastBaseX, Long.MIN_VALUE);
         this.order = buildOrder(res);
     }
 
@@ -70,12 +93,13 @@ public final class TerrainWorker extends Thread {
         long lastFlush = System.currentTimeMillis();
         while (!stop) {
             try {
-                if (FarConfig.enabled && pending.get() < 150_000) pass();
+                if (FarConfig.enabled && pending.get() < 60_000) pass();
                 long now = System.currentTimeMillis();
                 if (now - lastFlush > 20_000) {
                     lastFlush = now;
                     store.flushDirty();
                     store.evictFar(camX, camZ, res);
+                    rd.reset();
                 }
                 Thread.sleep(25);
             } catch (InterruptedException e) {
@@ -91,18 +115,62 @@ public final class TerrainWorker extends Thread {
         }
     }
 
+    private void publish() {
+        if (cur.n == 0) return;
+        pending.addAndGet(cur.n);
+        out.add(cur);
+        cur = new Batch();
+    }
+
+    /** Looks one cell up in the store and queues its texel. Marks the cell as owned by its window slot. */
+    private void emit(int li, long ccx, long ccz) {
+        int idx = (int) (Math.floorMod(ccx, (long) res) + Math.floorMod(ccz, (long) res) * res);
+        owner[li][idx] = (ccx << 32) ^ (ccz & 0xFFFFFFFFL);
+        long v = rd.get(li, (int) ccx, (int) ccz);
+        int water = 0;
+        float r = 0f, g = 0f, h = UNKNOWN;
+        if (v != 0L) {
+            r = (float) ColumnStore.rgb(v);
+            g = (float) ColumnStore.side(v);
+            water = ColumnStore.water(v) & 255;
+            h = ColumnStore.height(v);
+        }
+        // wrap tag: which lap of the torus this cell belongs to (8 bits per axis) - see cellAt() in the shader
+        int tx = (int) (Math.floorDiv(ccx, (long) res) & 255L);
+        int tz = (int) (Math.floorDiv(ccz, (long) res) & 255L);
+        float b = (float) (water | (tx << 8) | (tz << 16));
+
+        Batch c = cur;
+        if (c.n == BATCH) {
+            publish();
+            c = cur;
+        }
+        int i = c.n++;
+        c.lvl[i] = li;
+        c.idx[i] = idx;
+        int o = i * 4;
+        c.v[o] = r;
+        c.v[o + 1] = g;
+        c.v[o + 2] = b;
+        c.v[o + 3] = h;
+    }
+
+    /** Refreshes exactly the cells that belong to invalidated chunks (if they are inside a level's window). */
     private void drainInvalidations() {
         Long k;
-        while ((k = invalid.poll()) != null) {
+        int guard = 0;
+        while ((k = invalid.poll()) != null && guard++ < 4096) {
             int cx = (int) (k >> 32), cz = (int) (long) k;
             int x0 = cx * 16, z0 = cz * 16;
             for (int li = 0; li < levels; li++) {
                 int cell = 1 << li;
-                int ax0 = Math.floorDiv(x0, cell), ax1 = Math.floorDiv(x0 + 15, cell);
-                int az0 = Math.floorDiv(z0, cell), az1 = Math.floorDiv(z0 + 15, cell);
-                for (int az = az0; az <= az1; az++) {
-                    for (int ax = ax0; ax <= ax1; ax++) {
-                        owner[li][Math.floorMod(ax, res) + Math.floorMod(az, res) * res] = Long.MIN_VALUE;
+                long ax0 = Math.floorDiv(x0, cell), ax1 = Math.floorDiv(x0 + 15, cell);
+                long az0 = Math.floorDiv(z0, cell), az1 = Math.floorDiv(z0 + 15, cell);
+                for (long az = az0; az <= az1; az++) {
+                    if (az < curBaseZ[li] || az >= curBaseZ[li] + res) continue;
+                    for (long ax = ax0; ax <= ax1; ax++) {
+                        if (ax < curBaseX[li] || ax >= curBaseX[li] + res) continue;
+                        emit(li, ax, az);
                     }
                 }
             }
@@ -110,40 +178,39 @@ public final class TerrainWorker extends Thread {
     }
 
     private void pass() {
-        drainInvalidations();
         double cx = camX, cz = camZ;
-        float perLevel = Math.max(100f, (float) FarConfig.samplesPerPass / levels);
-
         for (int li = 0; li < levels; li++) {
-            int cell = 1 << li;
-            long baseX = Math.floorDiv((long) Math.floor(cx), (long) cell) - res / 2;
-            long baseZ = Math.floorDiv((long) Math.floor(cz), (long) cell) - res / 2;
-            long[] own = owner[li];
-            float work = 0f;
+            long cell = 1L << li;
+            curBaseX[li] = Math.floorDiv((long) Math.floor(cx), cell) - res / 2;
+            curBaseZ[li] = Math.floorDiv((long) Math.floor(cz), cell) - res / 2;
+            if (curBaseX[li] != lastBaseX[li] || curBaseZ[li] != lastBaseZ[li]) {
+                lastBaseX[li] = curBaseX[li];
+                lastBaseZ[li] = curBaseZ[li];
+                need[li] = true;
+            }
+        }
+        drainInvalidations();
 
+        int perLevel = Math.max(500, FarConfig.samplesPerPass * 4 / levels);
+        for (int li = 0; li < levels; li++) {
+            if (!need[li]) continue;
+            long baseX = curBaseX[li], baseZ = curBaseZ[li];
+            long[] own = owner[li];
+            int done = 0;
+            boolean complete = true;
             for (int k = 0; k < order.length; k++) {
                 int o = order[k];
                 long ccx = baseX + (o % res), ccz = baseZ + (o / res);
-                int idx = Math.floorMod(ccx, res) + Math.floorMod(ccz, res) * res;
-                long key = (ccx << 32) ^ (ccz & 0xFFFFFFFFL);
-                if (own[idx] == key) continue;
-                own[idx] = key;
-
-                long v = store.get(li, (int) ccx, (int) ccz);
-                work += 0.02f;
-
-                Update u;
-                if (v == 0L) {
-                    u = new Update(li, idx, 0f, 0f, 0f, UNKNOWN);
-                } else {
-                    // r = top RGB, g = wall RGB, b = water depth, h = height (RGB packed into floats, exact up to 2^24)
-                    u = new Update(li, idx, (float) ColumnStore.rgb(v), (float) ColumnStore.side(v),
-                            (float) ColumnStore.water(v), ColumnStore.height(v));
+                int idx = (int) (Math.floorMod(ccx, (long) res) + Math.floorMod(ccz, (long) res) * res);
+                if (own[idx] == ((ccx << 32) ^ (ccz & 0xFFFFFFFFL))) continue;
+                emit(li, ccx, ccz);
+                if (++done >= perLevel) {
+                    complete = false;
+                    break;
                 }
-                out.add(u);
-                pending.incrementAndGet();
-                if (work >= perLevel) break;
             }
+            if (complete) need[li] = false;
         }
+        publish();
     }
 }
