@@ -1,0 +1,156 @@
+package com.farhorizon.client;
+
+import com.farhorizon.FarConfig;
+import com.farhorizon.FarHorizon;
+import com.farhorizon.data.ColumnStore;
+import net.minecraft.client.Camera;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.multiplayer.ServerData;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.chunk.ChunkStatus;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.phys.Vec3;
+import net.minecraftforge.fml.loading.FMLPaths;
+import org.joml.Matrix4f;
+
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+
+/** Everything that belongs to one client level: store, worker thread, GPU levels and renderer. */
+public final class FarSession {
+    private static final int CHUNKS_PER_TICK = 3;
+
+    public final ClientLevel level;
+    public final ClipLevel[] levels;
+    public final ColumnStore store;
+    public final TerrainWorker worker;
+    private final FarRenderer renderer;
+    private final int res, levelCount;
+    private final boolean diskOn = FarConfig.diskCache, generatorOn = FarConfig.generateUnloaded;
+
+    private long[] sweepOrder;
+    private int sweepRadius = -1, sweepCursor;
+
+    private FarSession(ClientLevel level, int res, int levelCount, ColumnStore store, TerrainWorker worker,
+                       ClipLevel[] levels, FarRenderer renderer) {
+        this.level = level;
+        this.res = res;
+        this.levelCount = levelCount;
+        this.store = store;
+        this.worker = worker;
+        this.levels = levels;
+        this.renderer = renderer;
+    }
+
+    public static FarSession create(ClientLevel level) {
+        Minecraft mc = Minecraft.getInstance();
+        int res = FarConfig.gridRes();
+        int count = FarConfig.levelCount(res);
+
+        Path dir = null;
+        if (FarConfig.diskCache) {
+            dir = FMLPaths.GAMEDIR.get().resolve("farhorizon").resolve(worldId(mc)).resolve(sanitize(level.dimension().location().toString()));
+        }
+        ColumnStore store = new ColumnStore(dir);
+        GeneratorSampler gen = FarConfig.generateUnloaded ? GeneratorSampler.create(level) : null;
+
+        ClipLevel[] levels = new ClipLevel[count];
+        for (int i = 0; i < count; i++) levels[i] = new ClipLevel(i, res);
+        FarRenderer renderer = new FarRenderer(res);
+
+        TerrainWorker worker = new TerrainWorker(store, gen, count, res);
+        if (mc.player != null) {
+            worker.camX = mc.player.getX();
+            worker.camZ = mc.player.getZ();
+        }
+        worker.start();
+        FarHorizon.LOGGER.info("Far Horizon: session started (levels={}, grid={}, far={} chunks, generator={}, cache={})",
+                count, res, FarConfig.farDistance, gen != null, dir);
+        return new FarSession(level, res, count, store, worker, levels, renderer);
+    }
+
+    private static String worldId(Minecraft mc) {
+        if (mc.getSingleplayerServer() != null) {
+            return "sp_" + sanitize(mc.getSingleplayerServer().getWorldData().getLevelName());
+        }
+        ServerData sd = mc.getCurrentServer();
+        return "mp_" + sanitize(sd != null ? sd.ip : "unknown");
+    }
+
+    private static String sanitize(String s) {
+        return s.replaceAll("[^A-Za-z0-9._-]", "_");
+    }
+
+    /** True when the config changed in a way that needs the session (GPU levels, worker, cache) rebuilt. */
+    public boolean isStale() {
+        int r = FarConfig.gridRes();
+        return r != res
+                || FarConfig.levelCount(r) != levelCount
+                || FarConfig.diskCache != diskOn
+                || FarConfig.generateUnloaded != generatorOn;
+    }
+
+    public void tick(Minecraft mc) {
+        if (mc.player == null) return;
+        worker.camX = mc.player.getX();
+        worker.camZ = mc.player.getZ();
+        sweep(mc);
+    }
+
+    /** Re-scans a few loaded chunks per tick (nearest first, cycling) so edits and missed load events get picked up. */
+    private void sweep(Minecraft mc) {
+        int rd = mc.options.getEffectiveRenderDistance();
+        if (rd != sweepRadius || sweepOrder == null) {
+            sweepRadius = rd;
+            sweepCursor = 0;
+            List<int[]> offs = new ArrayList<>();
+            for (int dx = -rd; dx <= rd; dx++) {
+                for (int dz = -rd; dz <= rd; dz++) {
+                    if (dx * dx + dz * dz <= rd * rd) offs.add(new int[]{dx, dz});
+                }
+            }
+            offs.sort((a, b) -> Integer.compare(a[0] * a[0] + a[1] * a[1], b[0] * b[0] + b[1] * b[1]));
+            sweepOrder = new long[offs.size()];
+            for (int i = 0; i < sweepOrder.length; i++) {
+                sweepOrder[i] = ((long) offs.get(i)[0] << 32) | (offs.get(i)[1] & 0xFFFFFFFFL);
+            }
+        }
+        ChunkPos pc = mc.player.chunkPosition();
+        for (int n = 0; n < CHUNKS_PER_TICK; n++) {
+            long o = sweepOrder[sweepCursor];
+            sweepCursor = (sweepCursor + 1) % sweepOrder.length;
+            LevelChunk c = level.getChunkSource().getChunk(pc.x + (int) (o >> 32), pc.z + (int) (long) o, ChunkStatus.FULL, false);
+            if (c != null) ChunkScanner.scan(level, c, store, worker);
+        }
+    }
+
+    /** Called from the render thread at the right render stage. */
+    public void render(Matrix4f view, Matrix4f proj, Camera cam, float partialTick) {
+        Vec3 p = cam.getPosition();
+        worker.camX = p.x;
+        worker.camZ = p.z;
+
+        TerrainWorker.Update u;
+        while ((u = worker.out.poll()) != null) {
+            worker.pending.decrementAndGet();
+            levels[u.level()].apply(u);
+        }
+        for (ClipLevel l : levels) l.upload(FarConfig.uploadRows);
+
+        if (renderer.isOk()) renderer.draw(this, view, proj, cam, partialTick);
+    }
+
+    public void disableRenderer() {
+        renderer.disable();
+    }
+
+    public void close() {
+        worker.shutdown();
+        store.flushDirty();
+        for (ClipLevel l : levels) l.delete();
+        renderer.delete();
+        FarHorizon.LOGGER.info("Far Horizon: session closed");
+    }
+}
