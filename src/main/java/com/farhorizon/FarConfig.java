@@ -16,7 +16,7 @@ public final class FarConfig {
     public static final ForgeConfigSpec.IntValue HEIGHT_BIAS;
     public static final ForgeConfigSpec.IntValue FOG_START;
     public static final ForgeConfigSpec.IntValue VANILLA_OVERLAP;
-    public static final ForgeConfigSpec.BooleanValue GENERATE_UNLOADED;
+    public static final ForgeConfigSpec.BooleanValue READ_SAVED_CHUNKS;
     public static final ForgeConfigSpec.BooleanValue DISK_CACHE;
     public static final ForgeConfigSpec.IntValue SAMPLES_PER_PASS;
     public static final ForgeConfigSpec.IntValue UPLOAD_ROWS;
@@ -32,7 +32,7 @@ public final class FarConfig {
         FAR_DISTANCE = b.comment("How far the LOD terrain is drawn, in chunks (16 blocks each).")
                 .defineInRange("farDistanceChunks", 160, 32, 512);
         GRID_SIZE = b.comment("Clipmap texture size per LOD level (rounded to a multiple of 32). Bigger = sharper, more VRAM/CPU.")
-                .defineInRange("gridSize", 256, 128, 512);
+                .defineInRange("gridSize", 512, 128, 512);
         FRUSTUM_CULLING = b.comment("Skip terrain tiles outside the camera view / inside the vanilla area / beyond far distance.")
                 .define("frustumCulling", true);
         HEIGHT_BIAS = b.comment("Blocks LOD terrain is sunk per level to avoid z-fighting with vanilla chunks and coarser levels.")
@@ -41,8 +41,8 @@ public final class FarConfig {
                 .defineInRange("fogStartPercent", 70, 0, 95);
         VANILLA_OVERLAP = b.comment("Chunks of LOD terrain hidden under vanilla chunks (prevents gaps at the border).")
                 .defineInRange("vanillaOverlapChunks", 1, 0, 4);
-        GENERATE_UNLOADED = b.comment("Singleplayer only: sample the world generator for terrain that was never loaded (no chunk generation).")
-                .define("generateUnloaded", true);
+        READ_SAVED_CHUNKS = b.comment("Singleplayer only: read the real terrain of unloaded chunks from the world save (no chunk loading, no generation).")
+                .define("readSavedChunks", true);
         DISK_CACHE = b.comment("Store scanned terrain on disk (.minecraft/farhorizon/...) so distant land is visible immediately next time.")
                 .define("diskCache", true);
         SAMPLES_PER_PASS = b.comment("Terrain samples computed per 25 ms worker pass. Lower = less CPU, slower fill of the horizon.")
@@ -62,7 +62,7 @@ public final class FarConfig {
     }
 
     // baked values (safe defaults before the config is loaded)
-    public static volatile boolean enabled = true, frustumCulling = true, generateUnloaded = true, diskCache = true,
+    public static volatile boolean enabled = true, frustumCulling = true, readSavedChunks = true, diskCache = true,
             shaderCompat = true, entityCulling = true;
     public static volatile int farDistance = 160, gridSize = 256, heightBias = 2, fogStart = 70,
             vanillaOverlap = 1, samplesPerPass = 4000, uploadRows = 48, entityCullRange = 64, entityCullInterval = 3;
@@ -82,7 +82,7 @@ public final class FarConfig {
             heightBias = HEIGHT_BIAS.get();
             fogStart = FOG_START.get();
             vanillaOverlap = VANILLA_OVERLAP.get();
-            generateUnloaded = GENERATE_UNLOADED.get();
+            readSavedChunks = READ_SAVED_CHUNKS.get();
             diskCache = DISK_CACHE.get();
             samplesPerPass = SAMPLES_PER_PASS.get();
             uploadRows = UPLOAD_ROWS.get();
@@ -102,12 +102,12 @@ public final class FarConfig {
     }
 
     /**
-     * Number of LOD levels. Level i has cells of (4 << i) blocks and covers res * 2 << i blocks in each
-     * direction from the camera (half extent), so we need enough levels to reach the far distance.
+     * Number of LOD levels. Level i has cells of (1 << i) blocks and covers (res / 2) << i blocks in each
+     * direction from the camera, so we need enough levels to reach the far distance.
      */
     public static int levelCount(int res) {
         long need = farDistance * 16L;
-        long half0 = res * 2L;
+        long half0 = res / 2L;
         int l = 1;
         while (l < 8 && (half0 << (l - 1)) < need) l++;
         return l;

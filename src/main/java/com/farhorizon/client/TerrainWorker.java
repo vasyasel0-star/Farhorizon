@@ -11,7 +11,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 /**
  * Background thread that keeps the toroidal clipmap textures filled. Per LOD level it walks the cells around the
  * camera nearest-first and, for every cell that is not up to date, looks the terrain up in the ColumnStore
- * (or asks the world generator in singleplayer) and queues a texel update for the render thread.
+ * and queues a texel update for the render thread.
  * No GL calls here.
  */
 public final class TerrainWorker extends Thread {
@@ -25,17 +25,15 @@ public final class TerrainWorker extends Thread {
 
     private final ConcurrentLinkedQueue<Long> invalid = new ConcurrentLinkedQueue<>();
     private final ColumnStore store;
-    private final GeneratorSampler gen;
     private final int levels, res;
     private final long[][] owner;
     private final int[] order;
     private volatile boolean stop;
 
-    public TerrainWorker(ColumnStore store, GeneratorSampler gen, int levels, int res) {
+    public TerrainWorker(ColumnStore store, int levels, int res) {
         super("FarHorizon-Worker");
         setDaemon(true);
         this.store = store;
-        this.gen = gen;
         this.levels = levels;
         this.res = res;
         this.owner = new long[levels][res * res];
@@ -77,8 +75,7 @@ public final class TerrainWorker extends Thread {
                 if (now - lastFlush > 20_000) {
                     lastFlush = now;
                     store.flushDirty();
-                    int rr = (int) ((FarConfig.farDistance * 16L + 1024L) / 256L) + 1;
-                    store.evictFar(Math.floorDiv((int) camX, 256), Math.floorDiv((int) camZ, 256), rr);
+                    store.evictFar(camX, camZ, res);
                 }
                 Thread.sleep(25);
             } catch (InterruptedException e) {
@@ -100,7 +97,7 @@ public final class TerrainWorker extends Thread {
             int cx = (int) (k >> 32), cz = (int) (long) k;
             int x0 = cx * 16, z0 = cz * 16;
             for (int li = 0; li < levels; li++) {
-                int cell = 4 << li;
+                int cell = 1 << li;
                 int ax0 = Math.floorDiv(x0, cell), ax1 = Math.floorDiv(x0 + 15, cell);
                 int az0 = Math.floorDiv(z0, cell), az1 = Math.floorDiv(z0 + 15, cell);
                 for (int az = az0; az <= az1; az++) {
@@ -118,7 +115,7 @@ public final class TerrainWorker extends Thread {
         float perLevel = Math.max(100f, (float) FarConfig.samplesPerPass / levels);
 
         for (int li = 0; li < levels; li++) {
-            int cell = 4 << li;
+            int cell = 1 << li;
             long baseX = Math.floorDiv((long) Math.floor(cx), (long) cell) - res / 2;
             long baseZ = Math.floorDiv((long) Math.floor(cz), (long) cell) - res / 2;
             long[] own = owner[li];
@@ -132,25 +129,16 @@ public final class TerrainWorker extends Thread {
                 if (own[idx] == key) continue;
                 own[idx] = key;
 
-                // sample point = center of the cell, mapped to the 4x4-block store grid
-                long bx = ccx * cell + cell / 2, bz = ccz * cell + cell / 2;
-                int sx = (int) Math.floorDiv(bx, 4L), sz = (int) Math.floorDiv(bz, 4L);
-                long v = store.get(sx, sz);
-                if (v == 0L && gen != null && FarConfig.generateUnloaded) {
-                    v = gen.sample(sx * 4 + 2, sz * 4 + 2);
-                    if (v != 0L) store.put(sx, sz, v);
-                    work += 1f;
-                }
+                long v = store.get(li, (int) ccx, (int) ccz);
                 work += 0.02f;
 
                 Update u;
                 if (v == 0L) {
                     u = new Update(li, idx, 0f, 0f, 0f, UNKNOWN);
                 } else {
-                    int rgb = ColumnStore.rgb(v);
-                    u = new Update(li, idx,
-                            ((rgb >> 16) & 255) / 255f, ((rgb >> 8) & 255) / 255f, (rgb & 255) / 255f,
-                            ColumnStore.height(v));
+                    // r = top RGB, g = wall RGB, b = water depth, h = height (RGB packed into floats, exact up to 2^24)
+                    u = new Update(li, idx, (float) ColumnStore.rgb(v), (float) ColumnStore.side(v),
+                            (float) ColumnStore.water(v), ColumnStore.height(v));
                 }
                 out.add(u);
                 pending.incrementAndGet();

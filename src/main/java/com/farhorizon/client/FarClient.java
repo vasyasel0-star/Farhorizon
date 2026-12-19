@@ -104,10 +104,6 @@ public final class FarClient {
         FarSession s = session;
         if (s == null || !e.getLevel().isClientSide()) return;
         if (e.getLevel() != s.level || !(e.getChunk() instanceof LevelChunk chunk)) return;
-        try {
-            ChunkScanner.scan(s.level, chunk, s.store, s.worker);
-        } catch (Throwable t) {
-            // never let a scan error break chunk handling
-        }
+        s.enqueue(chunk);
     }
 }

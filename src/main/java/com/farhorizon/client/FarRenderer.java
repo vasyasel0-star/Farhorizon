@@ -45,15 +45,22 @@ public final class FarRenderer {
             uniform float uBias;
             uniform float uSea;
             out vec3 vColor;
+            out vec3 vSide;
+            out float vWater;
             out float vKnown;
             out vec3 vRel;
             out vec3 vNormal;
+            flat out vec2 vCell;
 
             ivec2 texelOf(ivec2 c) {
                 return c - uRes * ivec2(floor(vec2(c) / float(uRes)));
             }
             vec4 cellAt(ivec2 c) {
                 return texelFetch(uData, texelOf(c), 0);
+            }
+            vec3 unpackRGB(float f) {
+                int v = int(f + 0.5);
+                return vec3(float((v >> 16) & 255), float((v >> 8) & 255), float(v & 255)) / 255.0;
             }
             void main() {
                 ivec2 c = uBase + ivec2(aGrid);
@@ -73,8 +80,11 @@ public final class FarRenderer {
                                 h - uBias - uCamY,
                                 (aGrid.y + 0.5) * uCell + uOffset.y);
                 vRel = rel;
-                vColor = d.rgb;
+                vColor = known > 0.5 ? unpackRGB(d.r) : vec3(0.0);
+                vSide = known > 0.5 ? unpackRGB(d.g) : vec3(0.0);
+                vWater = known > 0.5 ? d.b : 0.0;
                 vKnown = known;
+                vCell = vec2(c);
                 gl_Position = uProj * (uView * vec4(rel, 1.0));
             }
             """;
@@ -82,23 +92,42 @@ public final class FarRenderer {
     private static final String FRAG = """
             #version 150
             in vec3 vColor;
+            in vec3 vSide;
+            in float vWater;
             in float vKnown;
             in vec3 vRel;
             in vec3 vNormal;
+            flat in vec2 vCell;
             uniform float uHole;
             uniform float uFogStart;
             uniform float uFogEnd;
             uniform vec3 uFogColor;
             uniform float uLight;
+            uniform float uNoise;
             out vec4 fragColor;
+
+            float hash(vec2 p) {
+                return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);
+            }
             void main() {
                 if (vKnown < 0.999) discard;
                 if (max(abs(vRel.x), abs(vRel.z)) < uHole) discard;
                 float dist = length(vRel);
                 if (dist > uFogEnd) discard;
-                vec3 n = normalize(vNormal);
+
+                // face normal from screen derivatives: steep faces (cliffs, building walls) use the wall color
+                vec3 fn = normalize(cross(dFdx(vRel), dFdy(vRel)));
+                if (fn.y < 0.0) fn = -fn;
+                float steep = 1.0 - smoothstep(0.35, 0.75, fn.y);
+                vec3 base = mix(vColor, vSide, steep);
+                vec3 n = normalize(mix(normalize(vNormal), fn, steep));
+
                 float diff = 0.55 + 0.45 * max(dot(n, normalize(vec3(0.4, 0.8, 0.3))), 0.0);
-                vec3 col = vColor * diff * uLight;
+                float grain = 1.0 + (hash(vCell) - 0.5) * uNoise; // per-block variation, like texture noise
+                vec3 col = base * grain * diff * uLight;
+                if (vWater > 0.5) {
+                    col *= mix(1.0, 0.45, 1.0 - exp(-vWater * 0.07)); // deeper water is darker
+                }
                 float f = smoothstep(uFogStart, uFogEnd, dist);
                 fragColor = vec4(mix(col, uFogColor, f), 1.0);
             }
@@ -110,7 +139,7 @@ public final class FarRenderer {
     private boolean ok;
 
     private int uProj, uView, uData, uBase, uOffset, uCell, uRes, uCamY, uBias, uSea,
-            uHole, uFogStart, uFogEnd, uFogColor, uLight;
+            uHole, uFogStart, uFogEnd, uFogColor, uLight, uNoise;
     private final FloatBuffer mat = BufferUtils.createFloatBuffer(16);
 
     public FarRenderer(int res) {
@@ -171,6 +200,7 @@ public final class FarRenderer {
         uFogEnd = GL20.glGetUniformLocation(program, "uFogEnd");
         uFogColor = GL20.glGetUniformLocation(program, "uFogColor");
         uLight = GL20.glGetUniformLocation(program, "uLight");
+        uNoise = GL20.glGetUniformLocation(program, "uNoise");
     }
 
     private void buildMesh() {
@@ -306,6 +336,7 @@ public final class FarRenderer {
             GL20.glUniform1f(uCell, cell);
             GL20.glUniform1f(uBias, FarConfig.heightBias * (float) (1 << li));
             GL20.glUniform1f(uHole, hole);
+            GL20.glUniform1f(uNoise, li < 2 ? 0.10f : 0.05f);
 
             int run = -1;
             for (int t = 0; t <= total; t++) {

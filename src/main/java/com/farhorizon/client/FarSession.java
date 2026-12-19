@@ -8,6 +8,7 @@ import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.ServerData;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.ChunkStatus;
 import net.minecraft.world.level.chunk.LevelChunk;
@@ -20,6 +21,7 @@ import org.lwjgl.opengl.GL13;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ConcurrentLinkedQueue;
 
 /** Everything that belongs to one client level: store, worker thread, GPU levels and renderer. */
 public final class FarSession {
@@ -30,14 +32,16 @@ public final class FarSession {
     public final ColumnStore store;
     public final TerrainWorker worker;
     private final FarRenderer renderer;
+    private final SaveLoader loader;
+    private final ConcurrentLinkedQueue<LevelChunk> scanQueue = new ConcurrentLinkedQueue<>();
     private final int res, levelCount;
-    private final boolean diskOn = FarConfig.diskCache, generatorOn = FarConfig.generateUnloaded;
+    private final boolean diskOn = FarConfig.diskCache, loaderOn = FarConfig.readSavedChunks;
 
     private long[] sweepOrder;
     private int sweepRadius = -1, sweepCursor;
 
     private FarSession(ClientLevel level, int res, int levelCount, ColumnStore store, TerrainWorker worker,
-                       ClipLevel[] levels, FarRenderer renderer) {
+                       ClipLevel[] levels, FarRenderer renderer, SaveLoader loader) {
         this.level = level;
         this.res = res;
         this.levelCount = levelCount;
@@ -45,6 +49,7 @@ public final class FarSession {
         this.worker = worker;
         this.levels = levels;
         this.renderer = renderer;
+        this.loader = loader;
     }
 
     public static FarSession create(ClientLevel level) {
@@ -57,21 +62,34 @@ public final class FarSession {
             dir = FMLPaths.GAMEDIR.get().resolve("farhorizon").resolve(worldId(mc)).resolve(sanitize(level.dimension().location().toString()));
         }
         ColumnStore store = new ColumnStore(dir);
-        GeneratorSampler gen = FarConfig.generateUnloaded ? GeneratorSampler.create(level) : null;
 
         ClipLevel[] levels = new ClipLevel[count];
         for (int i = 0; i < count; i++) levels[i] = new ClipLevel(i, res);
         FarRenderer renderer = new FarRenderer(res);
 
-        TerrainWorker worker = new TerrainWorker(store, gen, count, res);
+        TerrainWorker worker = new TerrainWorker(store, count, res);
         if (mc.player != null) {
             worker.camX = mc.player.getX();
             worker.camZ = mc.player.getZ();
         }
         worker.start();
-        FarHorizon.LOGGER.info("Far Horizon: session started (levels={}, grid={}, far={} chunks, generator={}, cache={})",
-                count, res, FarConfig.farDistance, gen != null, dir);
-        return new FarSession(level, res, count, store, worker, levels, renderer);
+
+        SaveLoader loader = null;
+        if (FarConfig.readSavedChunks && mc.getSingleplayerServer() != null) {
+            ServerLevel sl = mc.getSingleplayerServer().getLevel(level.dimension());
+            if (sl != null) {
+                try {
+                    loader = new SaveLoader(mc.getSingleplayerServer(), sl, level, store, worker, count, res);
+                    loader.start();
+                } catch (Throwable t) {
+                    FarHorizon.LOGGER.error("Far Horizon: save loader failed to start", t);
+                    loader = null;
+                }
+            }
+        }
+        FarHorizon.LOGGER.info("Far Horizon: session started (levels={}, grid={}, far={} chunks, saveLoader={}, cache={})",
+                count, res, FarConfig.farDistance, loader != null, dir);
+        return new FarSession(level, res, count, store, worker, levels, renderer, loader);
     }
 
     private static String worldId(Minecraft mc) {
@@ -92,14 +110,24 @@ public final class FarSession {
         return r != res
                 || FarConfig.levelCount(r) != levelCount
                 || FarConfig.diskCache != diskOn
-                || FarConfig.generateUnloaded != generatorOn;
+                || FarConfig.readSavedChunks != loaderOn;
     }
 
     public void tick(Minecraft mc) {
         if (mc.player == null) return;
         worker.camX = mc.player.getX();
         worker.camZ = mc.player.getZ();
+        for (int n = 0; n < 8; n++) {
+            LevelChunk q = scanQueue.poll();
+            if (q == null) break;
+            ChunkScanner.scan(level, q, store, worker, levelCount);
+        }
         sweep(mc);
+    }
+
+    /** Chunk load/unload events queue the chunk here; a few are scanned per tick to avoid hitches. */
+    public void enqueue(LevelChunk chunk) {
+        if (scanQueue.size() < 20000) scanQueue.add(chunk);
     }
 
     /** Re-scans a few loaded chunks per tick (nearest first, cycling) so edits and missed load events get picked up. */
@@ -125,7 +153,7 @@ public final class FarSession {
             long o = sweepOrder[sweepCursor];
             sweepCursor = (sweepCursor + 1) % sweepOrder.length;
             LevelChunk c = level.getChunkSource().getChunk(pc.x + (int) (o >> 32), pc.z + (int) (long) o, ChunkStatus.FULL, false);
-            if (c != null) ChunkScanner.scan(level, c, store, worker);
+            if (c != null) ChunkScanner.scan(level, c, store, worker, levelCount);
         }
     }
 
@@ -159,6 +187,7 @@ public final class FarSession {
     }
 
     public void close() {
+        if (loader != null) loader.shutdown();
         worker.shutdown();
         store.flushDirty();
         for (ClipLevel l : levels) l.delete();

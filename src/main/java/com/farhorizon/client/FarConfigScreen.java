@@ -38,7 +38,7 @@ public final class FarConfigScreen extends Screen {
         addRenderableWidget(new IntSlider(xr, y, w, "Samples per pass", 500, 40000, 500, FarConfig.SAMPLES_PER_PASS));
         y += step;
         addRenderableWidget(new IntSlider(xl, y, w, "Upload rows / frame", 8, 256, 8, FarConfig.UPLOAD_ROWS));
-        addRenderableWidget(toggle(xr, y, w, "Sample world generator", FarConfig.GENERATE_UNLOADED));
+        addRenderableWidget(toggle(xr, y, w, "Read saved world chunks", FarConfig.READ_SAVED_CHUNKS));
         y += step;
         addRenderableWidget(toggle(xl, y, w, "Disk cache", FarConfig.DISK_CACHE));
         addRenderableWidget(toggle(xr, y, w, "Shader pack compat", FarConfig.SHADER_COMPAT));

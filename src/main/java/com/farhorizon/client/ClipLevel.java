@@ -21,7 +21,7 @@ public final class ClipLevel {
 
     public ClipLevel(int index, int res) {
         this.index = index;
-        this.cell = 4 << index;
+        this.cell = 1 << index;
         this.res = res;
         this.data = BufferUtils.createFloatBuffer(res * res * 4);
         this.dirty = new boolean[res];
