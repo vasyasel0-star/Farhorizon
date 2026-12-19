@@ -68,6 +68,6 @@ public final class GeneratorSampler {
         } else {
             rgb = biome.getGrassColor(x, z);
         }
-        return ColumnStore.pack(rgb & 0xFFFFFF, top);
+        return ColumnStore.pack(rgb & 0xFFFFFF, rgb & 0xFFFFFF, top, 0);
     }
 }

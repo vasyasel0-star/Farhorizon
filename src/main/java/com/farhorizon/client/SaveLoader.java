@@ -169,7 +169,7 @@ public final class SaveLoader extends Thread {
             Optional<CompoundTag> raw = cm.read(new ChunkPos(cx, cz)).get();
             if (raw.isEmpty()) return null;
             CompoundTag tag = cm.upgradeChunkTag(sl.dimension(), () -> server.overworld().getDataStorage(), raw.get(),
-                    cm.generator().getTypeNameForDataFixer());
+                    sl.getChunkSource().getGenerator().getTypeNameForDataFixer());
             if (!tag.getString("Status").contains("full")) return null;
 
             NbtChunk chunk = new NbtChunk(tag, sl.getMinSection(), sl.getSectionsCount(), blockCodec, biomeCodec, plains);
