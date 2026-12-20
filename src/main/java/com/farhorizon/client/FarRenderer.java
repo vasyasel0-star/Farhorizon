@@ -165,6 +165,8 @@ public final class FarRenderer {
             uniform float uFogEnd;
             uniform vec3 uFogColor;
             uniform float uLight;
+            uniform sampler2D uLightmap;
+            uniform int uUseLightmap;
             uniform float uNoise;
             uniform float uCell;
             uniform int uBlocky;
@@ -274,7 +276,9 @@ public final class FarRenderer {
                     diff = 0.55 + 0.45 * max(dot(n, normalize(vec3(0.4, 0.8, 0.3))), 0.0);
                 }
                 float grain = 1.0 + (hash(vCell) - 0.5) * uNoise;
-                vec3 col = base * grain * diff * uLight;
+                // the real vanilla lightmap (sky light 15): exact day/night, moon, rain, gamma setting
+                vec3 lightCol = uUseLightmap == 1 ? texture(uLightmap, vec2(0.5 / 16.0, 15.0 / 16.0)).rgb : vec3(uLight);
+                vec3 col = base * grain * diff * lightCol;
                 if (vWater > 0.5 && fWall < 0.5) {
                     col *= mix(1.0, 0.45, 1.0 - exp(-vWater * 0.07)); // deeper water is darker
                 }
@@ -509,7 +513,8 @@ public final class FarRenderer {
         float v = 1.0f - (Mth.cos(tod * (float) (Math.PI * 2.0)) * 2.0f + 0.2f);
         float light = (1.0f - Mth.clamp(v, 0f, 1f)) * 0.8f + 0.2f;
         if (!level.dimensionType().hasSkyLight()) light = 0.8f; // The End: no day/night cycle
-        float fogStart = Math.max(rd * 16f, far * FarConfig.fogStart / 100f);
+        boolean noFog = FogControl.active() && !level.dimensionType().hasCeiling();
+        float fogStart = noFog ? far - 0.01f : Math.max(rd * 16f, far * FarConfig.fogStart / 100f);
         float minY = level.getMinBuildHeight() - (float) camY;
         float maxY = level.getMaxBuildHeight() + 64f - (float) camY;
         boolean cull = FarConfig.frustumCulling;
@@ -555,6 +560,20 @@ public final class FarRenderer {
             prevTex3 = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
             GlStateManager._bindTexture(sceneDepthTex);
         }
+        int lmId = 0, prevTex4 = 0;
+        if (!pack) {
+            try {
+                lmId = RenderSystem.getShaderTexture(2); // vanilla lightmap, already set up by the level renderer
+                if (lmId != 0 && !GL11.glIsTexture(lmId)) lmId = 0;
+            } catch (Throwable t) {
+                lmId = 0;
+            }
+        }
+        if (lmId != 0) {
+            GlStateManager._activeTexture(GL13.GL_TEXTURE4);
+            prevTex4 = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
+            GlStateManager._bindTexture(lmId);
+        }
         GlStateManager._activeTexture(GL13.GL_TEXTURE0);
 
         RenderSystem.enableDepthTest();
@@ -581,6 +600,8 @@ public final class FarRenderer {
             GL20.glUniform1f(u("uFogEnd"), far);
             GL20.glUniform3f(u("uFogColor"), fc[0], fc[1], fc[2]);
             GL20.glUniform1f(u("uLight"), light);
+            GL20.glUniform1i(u("uLightmap"), 4);
+            GL20.glUniform1i(u("uUseLightmap"), lmId != 0 ? 1 : 0);
 
             GL20.glUniform1i(u("uDepthMode"), depthOk && !overlay ? 1 : 0);
             GL20.glUniform1i(u("uScene"), 3);
@@ -707,6 +728,10 @@ public final class FarRenderer {
             if (overlay) {
                 GlStateManager._activeTexture(GL13.GL_TEXTURE3);
                 GlStateManager._bindTexture(prevTex3);
+            }
+            if (lmId != 0) {
+                GlStateManager._activeTexture(GL13.GL_TEXTURE4);
+                GlStateManager._bindTexture(prevTex4);
             }
             GlStateManager._activeTexture(GL13.GL_TEXTURE2);
             GlStateManager._bindTexture(prevTex2);

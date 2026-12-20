@@ -129,6 +129,19 @@ public final class LodColors {
         return 0xFFFFFF;
     }
 
+    /** Biome water tint as it really looks from afar (the raw tint is much brighter than the water texture). */
+    public static int water(Biome biome) {
+        int c = biome.getWaterColor() & 0xFFFFFF;
+        return mul(c, 0xBFC7D9);
+    }
+
+    public static int mix(int a, int b, float t) {
+        int r = Math.round(((a >> 16) & 255) * (1f - t) + ((b >> 16) & 255) * t);
+        int g = Math.round(((a >> 8) & 255) * (1f - t) + ((b >> 8) & 255) * t);
+        int bl = Math.round((a & 255) * (1f - t) + (b & 255) * t);
+        return (r << 16) | (g << 8) | bl;
+    }
+
     public static int top(BlockState st, Biome biome, int x, int z) {
         int[] s = sample(st, Direction.UP);
         return s[1] >= 0 ? mul(s[0], tint(st, biome, x, z)) : s[0];

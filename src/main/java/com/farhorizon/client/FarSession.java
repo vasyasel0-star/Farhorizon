@@ -101,6 +101,7 @@ public final class FarSession {
             }
         }
         LodGenerator generator = null;
+        LodWriter.preferGenerated = false;
         FarPreload.reset();
         if (mc.getSingleplayerServer() != null) {
             FarPreload.available = true;
@@ -108,6 +109,7 @@ public final class FarSession {
                 try {
                     GeneratorSampler gs = GeneratorSampler.create(level);
                     if (gs != null) {
+                        LodWriter.preferGenerated = true;
                         generator = new LodGenerator(gs, store, worker, count, res);
                         generator.start();
                     }

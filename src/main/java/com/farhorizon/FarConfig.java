@@ -35,6 +35,7 @@ public final class FarConfig {
     public static final ForgeConfigSpec.IntValue LOD_THREADS;
     public static final ForgeConfigSpec.IntValue CPU_PERCENT;
     public static final ForgeConfigSpec.BooleanValue ADAPTIVE_LOAD;
+    public static final ForgeConfigSpec.BooleanValue DISABLE_FOG;
 
     static {
         ForgeConfigSpec.Builder b = new ForgeConfigSpec.Builder();
@@ -90,6 +91,8 @@ public final class FarConfig {
         SAVE_READS_PER_SEC = b.comment("Одиночная игра: максимум чанков в секунду, читаемых из сохранения для LOD. Меньше = меньше мешает загрузке настоящих чанков. "
                         + "Режим «Прогрузить LOD» эту границу снимает.")
                 .defineInRange("saveReadsPerSec", 300, 10, 5000);
+        DISABLE_FOG = b.comment("Убрать туман на краю ванильных чанков и на краю LOD (под водой, в лаве и при слепоте туман остаётся).")
+                .define("disableFog", true);
         CPU_PERCENT = b.comment("Сколько времени (в процентах) каждый фоновый поток LOD может быть занят. Остальное он спит. Меньше = меньше нагрузка на процессор, дольше строится LOD. Кнопка «Прогрузить LOD» это ограничение снимает.")
                 .defineInRange("cpuPercent", 50, 10, 100);
         ADAPTIVE_LOAD = b.comment("Сам снижать фоновую нагрузку, когда FPS заметно падает (и возвращать, когда FPS восстанавливается).")
@@ -100,7 +103,7 @@ public final class FarConfig {
     }
 
     // baked values (safe defaults before the config is loaded)
-    public static volatile boolean adaptiveLoad = true, enabled = true, frustumCulling = true, readSavedChunks = true, diskCache = true,
+    public static volatile boolean disableFog = true, adaptiveLoad = true, enabled = true, frustumCulling = true, readSavedChunks = true, diskCache = true,
             shaderCompat = true, entityCulling = true, fillGaps = true, shaderDepthCompress = true, generateFromSeed = true;
     public static volatile int farDistance = 256, lodBaseRadius = 192, gridSize = 256, heightBias = 2, fogStart = 70,
             vanillaOverlap = 1, samplesPerPass = 16000, uploadRows = 96, lodThreads = 0, cpuPercent = 50, entityCullRange = 64, entityCullInterval = 3,
@@ -140,6 +143,7 @@ public final class FarConfig {
             lodThreads = LOD_THREADS.get();
             cpuPercent = CPU_PERCENT.get();
             adaptiveLoad = ADAPTIVE_LOAD.get();
+            disableFog = DISABLE_FOG.get();
         } catch (IllegalStateException notLoadedYet) {
             // keep defaults
         }

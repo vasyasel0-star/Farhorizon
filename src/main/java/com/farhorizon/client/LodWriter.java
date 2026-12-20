@@ -6,6 +6,9 @@ import com.farhorizon.data.ColumnStore;
 public final class LodWriter {
     private LodWriter() {}
 
+    /** True when the world generator fills the LOD: then one loaded chunk must not overwrite a cell much larger than itself. */
+    public static volatile boolean preferGenerated;
+
     /** @return true if anything in the store changed. */
     public static boolean writeChunk(ColumnStore store, int cx, int cz, long[] cols, int minLevel, int maxLevel) {
         boolean changed = false;
@@ -21,7 +24,10 @@ public final class LodWriter {
                     }
                 }
             } else {
-                // cells larger than a chunk: only the chunk that contains the cell center writes it
+                // cells larger than a chunk: one chunk is a poor sample of the whole cell (it made fake plateaus/mountains),
+                // so with a generator (average of several samples) the chunk does not write these levels at all
+                if (preferGenerated) continue;
+                // without a generator only the chunk that contains the cell center writes it
                 long ccx = Math.floorDiv(cx * 16L, cell), ccz = Math.floorDiv(cz * 16L, cell);
                 if (Math.floorDiv(ccx * cell + cell / 2, 16L) != cx || Math.floorDiv(ccz * cell + cell / 2, 16L) != cz) continue;
                 long v = merge(cols, 0, 0, 16);
@@ -35,6 +41,7 @@ public final class LodWriter {
     public static boolean owns(int cx, int cz, int lvl) {
         long cell = 1L << lvl;
         if (cell <= 16) return true;
+        if (preferGenerated) return false;
         long ccx = Math.floorDiv(cx * 16L, cell), ccz = Math.floorDiv(cz * 16L, cell);
         return Math.floorDiv(ccx * cell + cell / 2, 16L) == cx && Math.floorDiv(ccz * cell + cell / 2, 16L) == cz;
     }
@@ -63,7 +70,10 @@ public final class LodWriter {
         }
         if (n == 0) return 0L;
         int rgb = ((sr / n) << 16) | ((sg / n) << 8) | (sb / n);
-        int h = (Math.floorDiv(sh, n) + maxH + 1) >> 1;
+        int mean = Math.floorDiv(sh, n);
+        // fine cells keep trees/buildings readable (halfway to the tallest column); from 8 blocks on use the plain mean,
+        // otherwise hills and canopies pile up into exaggerated relief far away
+        int h = size >= 8 ? mean : (mean + maxH + 1) >> 1;
         return ColumnStore.pack(rgb, ColumnStore.side(tallest), h, sw / n);
     }
 }

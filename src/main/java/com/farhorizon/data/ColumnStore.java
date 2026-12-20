@@ -26,7 +26,7 @@ import java.util.zip.InflaterInputStream;
  *   bit  60      known
  */
 public final class ColumnStore {
-    private static final int MAGIC = 0x46484332; // "FHC2"
+    private static final int MAGIC = 0x46484333; // "FHC3": colours/heights of older caches were wrong, they are rebuilt
     private static final int RS = 64;
 
     private record RKey(int level, int rx, int rz) {}

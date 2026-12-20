@@ -129,6 +129,8 @@ public final class FarConfigScreen extends Screen {
                 y += step;
                 addRenderableWidget(toggle(xl, y, w, "Авто-снижение нагрузки", FarConfig.ADAPTIVE_LOAD,
                         "Если FPS заметно падает, мод сам притормаживает фоновую работу и возвращает её, когда кадры восстановились."));
+                addRenderableWidget(toggle(xr, y, w, "Убрать туман", FarConfig.DISABLE_FOG,
+                        "Убирает туман на краю ванильных чанков и на краю LOD. Под водой, в лаве и при слепоте туман остаётся."));
             }
             default -> {
                 addRenderableWidget(toggle(xl, y, w, "Совместимость с шейдерами", FarConfig.SHADER_COMPAT,

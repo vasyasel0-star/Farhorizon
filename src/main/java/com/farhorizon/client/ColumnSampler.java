@@ -43,7 +43,7 @@ public final class ColumnSampler {
                 if (!isWater(src.get(x, yy, z))) break;
                 depth++;
             }
-            int rgb = biome.getWaterColor() & 0xFFFFFF;
+            int rgb = LodColors.water(biome);
             return ColumnStore.pack(rgb, rgb, y + 1, depth);
         }
         if (st.is(Blocks.LAVA)) {
