@@ -14,6 +14,8 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ChunkMap;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.dimension.DimensionType;
+import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.Biomes;
 import net.minecraft.world.level.block.Block;
@@ -22,6 +24,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.chunk.PalettedContainerRO;
 
+import java.util.Arrays;
 import java.util.Optional;
 
 /**
@@ -40,6 +43,7 @@ public final class SaveLoader extends Thread {
     private final Codec<PalettedContainerRO<Holder<Biome>>> biomeCodec;
     private final Biome plains;
     private final Long2ByteOpenHashMap doneLevel = new Long2ByteOpenHashMap();
+    private final SaveIndex index;
     private volatile boolean stop;
 
     public SaveLoader(MinecraftServer server, ServerLevel sl, ClientLevel cl, ColumnStore store, TerrainWorker worker,
@@ -55,6 +59,7 @@ public final class SaveLoader extends Thread {
         this.levels = levels;
         this.res = res;
         doneLevel.defaultReturnValue((byte) 127);
+        this.index = new SaveIndex(DimensionType.getStorageFolder(sl.dimension(), server.getWorldPath(LevelResource.ROOT)).resolve("region"));
 
         Registry<Biome> reg = sl.registryAccess().registryOrThrow(Registries.BIOME);
         Holder<Biome> plainsHolder = reg.getHolderOrThrow(Biomes.PLAINS);
@@ -70,28 +75,65 @@ public final class SaveLoader extends Thread {
         interrupt();
     }
 
+    private long[] list = new long[1024];
+    private int listN;
+
+    private void addCandidate(int dist, int cx, int cz) {
+        if (listN == list.length) list = Arrays.copyOf(list, listN * 2);
+        list[listN++] = ((long) dist << 42) | ((long) (cx & 0x1FFFFF) << 21) | (cz & 0x1FFFFFL);
+    }
+
+    /** Collects the saved chunks that still need reading, nearest first. Walks the region headers, not every chunk of the radius. */
+    private void buildList(int camCx, int camCz) {
+        listN = 0;
+        index.forEachChunk(camCx, camCz, FarConfig.farDistance, (cx, cz) -> {
+            long dx = Math.abs(cx * 16L + 8 - (long) worker.camX), dz = Math.abs(cz * 16L + 8 - (long) worker.camZ);
+            int f = finestLevel(Math.max(dx, dz));
+            if (f < 0) return;
+            if (doneLevel.get(ChunkPos.asLong(cx, cz)) <= f) return;
+            int testLevel = pickTestLevel(cx, cz, f);
+            if (testLevel < 0) return;
+            long cell = 1L << testLevel;
+            long ex = store.get(testLevel, (int) Math.floorDiv(cx * 16L + 8, cell), (int) Math.floorDiv(cz * 16L + 8, cell));
+            if (ex != 0L && !ColumnStore.isApprox(ex)) return; // real data already there
+            addCandidate(Math.max(Math.abs(cx - camCx), Math.abs(cz - camCz)), cx, cz);
+        });
+        Arrays.sort(list, 0, listN);
+    }
+
     @Override
     public void run() {
-        int anchorX = Integer.MIN_VALUE, anchorZ = Integer.MIN_VALUE, ring = 0;
+        int anchorX = Integer.MIN_VALUE, anchorZ = Integer.MIN_VALUE, pos = 0;
+        long lastBuild = 0;
         while (!stop) {
             try {
-                if (!FarConfig.enabled || !FarConfig.readSavedChunks || worker.pending.get() > 40_000) {
+                if (!FarConfig.enabled || !FarConfig.readSavedChunks) {
                     Thread.sleep(500);
+                    continue;
+                }
+                if (worker.pending.get() > 40_000) {
+                    Thread.sleep(30);
                     continue;
                 }
                 int camCx = Math.floorDiv((int) Math.floor(worker.camX), 16);
                 int camCz = Math.floorDiv((int) Math.floor(worker.camZ), 16);
-                if (Math.abs(camCx - anchorX) >= 3 || Math.abs(camCz - anchorZ) >= 3) {
+                long now = System.currentTimeMillis();
+                boolean moved = Math.abs(camCx - anchorX) >= 8 || Math.abs(camCz - anchorZ) >= 8;
+                if (pos >= listN && now - lastBuild > 2500 || moved) {
                     anchorX = camCx;
                     anchorZ = camCz;
-                    ring = 0;
+                    buildList(camCx, camCz);
+                    pos = 0;
+                    lastBuild = now;
                 }
-                if (ring > FarConfig.farDistance) {
-                    Thread.sleep(1000);
+                FarPreload.saveQueue = Math.max(0, listN - pos);
+                if (pos >= listN) {
+                    Thread.sleep(FarPreload.turbo ? 300 : 1000);
                     continue;
                 }
-                doRing(anchorX, anchorZ, ring);
-                ring++;
+                long e = list[pos++];
+                int cx = (int) (((e >> 21) & 0x1FFFFFL) << 43 >> 43), cz = (int) ((e & 0x1FFFFFL) << 43 >> 43);
+                handle(cx, cz);
             } catch (InterruptedException e) {
                 break;
             } catch (Throwable t) {
@@ -105,19 +147,11 @@ public final class SaveLoader extends Thread {
         }
     }
 
-    private void doRing(int ax, int az, int r) throws InterruptedException {
-        if (r == 0) {
-            handle(ax, az);
-            return;
+    private int pickTestLevel(int cx, int cz, int f) {
+        for (int l = f; l < levels; l++) {
+            if (l <= 4 || LodWriter.owns(cx, cz, l)) return l;
         }
-        for (int i = -r; i <= r && !stop; i++) {
-            handle(ax + i, az - r);
-            handle(ax + i, az + r);
-        }
-        for (int i = -r + 1; i <= r - 1 && !stop; i++) {
-            handle(ax - r, az + i);
-            handle(ax + r, az + i);
-        }
+        return -1;
     }
 
     /** Finest LOD level whose clipmap window contains a chunk at this block distance, or -1 if beyond all levels. */
@@ -137,21 +171,14 @@ public final class SaveLoader extends Thread {
         if (doneLevel.get(key) <= f) return;
         if (cl.getChunkSource().hasChunk(cx, cz)) return; // loaded chunks are scanned from memory
 
-        // which level do we test for "already known"? chunks beyond 16-block cells only write the cells they own
-        int testLevel = -1;
-        for (int l = f; l < levels; l++) {
-            if (l <= 4 || LodWriter.owns(cx, cz, l)) {
-                testLevel = l;
-                break;
-            }
-        }
+        int testLevel = pickTestLevel(cx, cz, f);
         if (testLevel < 0) {
             doneLevel.put(key, (byte) f);
             return;
         }
         long cell = 1L << testLevel;
-        int tx = (int) Math.floorDiv(cx * 16L + 8, cell), tz = (int) Math.floorDiv(cz * 16L + 8, cell);
-        if (store.get(testLevel, tx, tz) != 0L) {
+        long ex = store.get(testLevel, (int) Math.floorDiv(cx * 16L + 8, cell), (int) Math.floorDiv(cz * 16L + 8, cell));
+        if (ex != 0L && !ColumnStore.isApprox(ex)) {
             doneLevel.put(key, (byte) f);
             return;
         }
@@ -159,8 +186,10 @@ public final class SaveLoader extends Thread {
         long[] cols = readChunk(cx, cz);
         doneLevel.put(key, (byte) f);
         if (cols != null && LodWriter.writeChunk(store, cx, cz, cols, f, levels - 1)) worker.invalidateChunk(cx, cz);
-        // do not flood the integrated server's IO worker: it is shared with real chunk loading
-        Thread.sleep(Math.max(1, 1000 / Math.max(1, FarConfig.saveReadsPerSec)));
+        // normal mode: do not flood the integrated server's IO worker (shared with real chunk loading);
+        // "preload" mode runs at full speed
+        if (!FarPreload.turbo) Thread.sleep(Math.max(1, 1000 / Math.max(1, FarConfig.saveReadsPerSec)));
+        else Thread.yield();
     }
 
     /** @return 256 packed columns, or null if the chunk is not in the save / not fully generated / unreadable. */

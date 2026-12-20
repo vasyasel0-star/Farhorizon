@@ -35,6 +35,7 @@ public final class TerrainWorker extends Thread {
     public volatile double camX, camZ;
 
     private final ConcurrentLinkedQueue<Long> invalid = new ConcurrentLinkedQueue<>();
+    private final ConcurrentLinkedQueue<Long> invalidCells = new ConcurrentLinkedQueue<>();
     private final ColumnStore store;
     private final ColumnStore.Reader rd;
     private final int levels, res;
@@ -81,6 +82,11 @@ public final class TerrainWorker extends Thread {
 
     public void invalidateChunk(int chunkX, int chunkZ) {
         invalid.add(((long) chunkX << 32) | (chunkZ & 0xFFFFFFFFL));
+    }
+
+    /** Refresh exactly one cell of one level (used by the generator preloader). */
+    public void invalidateCell(int level, int cx, int cz) {
+        invalidCells.add(((long) level << 56) | ((long) (cx & 0xFFFFFFF) << 28) | (cz & 0xFFFFFFFL));
     }
 
     public void shutdown() {
@@ -158,6 +164,14 @@ public final class TerrainWorker extends Thread {
     /** Refreshes exactly the cells that belong to invalidated chunks (if they are inside a level's window). */
     private void drainInvalidations() {
         Long k;
+        int cnt = 0;
+        while ((k = invalidCells.poll()) != null && cnt++ < 30000) {
+            int li = (int) (k >>> 56);
+            long x = (k << 8) >> 36, z = (k << 36) >> 36;
+            if (li >= levels) continue;
+            if (x < curBaseX[li] || x >= curBaseX[li] + res || z < curBaseZ[li] || z >= curBaseZ[li] + res) continue;
+            emit(li, x, z);
+        }
         int guard = 0;
         while ((k = invalid.poll()) != null && guard++ < 4096) {
             int cx = (int) (k >> 32), cz = (int) (long) k;

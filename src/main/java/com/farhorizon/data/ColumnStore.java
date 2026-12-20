@@ -18,6 +18,7 @@ import java.util.zip.InflaterInputStream;
  *   bits 24..35  surface height + 512
  *   bits 36..43  water depth (0 = no water)
  *   bits 44..58  wall color RGB555 (color of the column's sides, used on steep slopes / building facades)
+ *   bit  59      approximate (made from the world generator, not from real blocks) - real data always replaces it
  *   bit  60      known
  */
 public final class ColumnStore {
@@ -43,6 +44,12 @@ public final class ColumnStore {
                 FarHorizon.LOGGER.warn("Far Horizon: cannot create cache dir {}", dir, e);
             }
         }
+    }
+
+    public static final long APPROX = 1L << 59;
+
+    public static boolean isApprox(long v) {
+        return (v & APPROX) != 0L;
     }
 
     public static long pack(int topRgb, int sideRgb, int height, int waterDepth) {
@@ -115,10 +122,24 @@ public final class ColumnStore {
     public boolean put(int level, int cx, int cz, long v) {
         Region r = region(level, cx >> 6, cz >> 6);
         int i = ((cz & 63) << 6) | (cx & 63);
-        if (r.data[i] == v) return false;
-        r.data[i] = v;
-        r.dirty = true;
-        return true;
+        synchronized (r) {
+            if (r.data[i] == v) return false;
+            r.data[i] = v;
+            r.dirty = true;
+            return true;
+        }
+    }
+
+    /** Writes only if the cell is still unknown (used for approximate data so it never overwrites real terrain). */
+    public boolean putIfUnknown(int level, int cx, int cz, long v) {
+        Region r = region(level, cx >> 6, cz >> 6);
+        int i = ((cz & 63) << 6) | (cx & 63);
+        synchronized (r) {
+            if (r.data[i] != 0L) return false;
+            r.data[i] = v;
+            r.dirty = true;
+            return true;
+        }
     }
 
     private Path file(RKey k) {

@@ -53,8 +53,13 @@ public final class GeneratorSampler {
         float temp = biome.getBaseTemperature();
 
         int rgb;
+        int water = 0;
         if (top <= seaLevel && (holder.is(BiomeTags.IS_OCEAN) || holder.is(BiomeTags.IS_RIVER))) {
             rgb = biome.getWaterColor();
+            water = holder.is(Biomes.DEEP_OCEAN) || holder.is(Biomes.DEEP_COLD_OCEAN) || holder.is(Biomes.DEEP_FROZEN_OCEAN)
+                    || holder.is(Biomes.DEEP_LUKEWARM_OCEAN) ? 40 : 12; // darker where deep
+        } else if (holder.is(BiomeTags.IS_END)) {
+            rgb = 0xDBDE9E; // end stone
         } else if (top > 200 || temp < 0.15f) {
             rgb = 0xF0F4F8; // snow
         } else if (holder.is(BiomeTags.IS_BEACH)) {
@@ -68,6 +73,6 @@ public final class GeneratorSampler {
         } else {
             rgb = biome.getGrassColor(x, z);
         }
-        return ColumnStore.pack(rgb & 0xFFFFFF, rgb & 0xFFFFFF, top, 0);
+        return ColumnStore.pack(rgb & 0xFFFFFF, rgb & 0xFFFFFF, top, water);
     }
 }

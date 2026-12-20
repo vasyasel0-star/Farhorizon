@@ -190,6 +190,13 @@ public final class FarRenderer {
             uniform float uDepthZs;
             uniform float uDepthZMax;
             uniform float uDepthC;
+            // overlay mode (shader packs): test against the pack's depth texture, fade out through alpha
+            uniform sampler2D uScene;
+            uniform int uSceneOn;
+            uniform vec2 uViewport;
+            uniform float uSceneFar;
+            uniform int uAlphaFog;
+            uniform float uVanillaFog;   // distance (cylinder) up to which vanilla terrain is still visible
             out vec4 fragColor;
 
             float hash(vec2 p) {
@@ -204,6 +211,10 @@ public final class FarRenderer {
                     e = uDepthZs + (uDepthZMax - uDepthZs) * u / (u + uDepthC);
                 }
                 return uDepthK * (1.0 - uDepthN / e);
+            }
+            float exactDepth(float z) {
+                z = min(z, uSceneFar);
+                return uDepthK * (1.0 - uDepthN / z);
             }
             void main() {
                 // derivatives first, before any discard
@@ -220,7 +231,9 @@ public final class FarRenderer {
                     ivec2 ci = ivec2(floor((vRel.xz + uCamFrac) / 16.0));
                     if (abs(ci.x) <= uMaskR && abs(ci.y) <= uMaskR) {
                         ivec2 a = (uCamChunk + ci) & ivec2(127);
-                        if (texelFetch(uMask, a, 0).r > 0.5) discard;
+                        // vanilla terrain is fogged away beyond the render distance (also straight DOWN when you fly high):
+                        // only hide the LOD where vanilla really shows the terrain
+                        if (texelFetch(uMask, a, 0).r > 0.5 && max(length(vRel.xz), abs(vRel.y)) < uVanillaFog) discard;
                     }
                 }
                 if (uHasFine == 1 && cheb < uFineOuter - uCell) { // one coarse cell of overlap hides the seam
@@ -239,6 +252,12 @@ public final class FarRenderer {
                                     && fetchCell(uFine, c0 + ivec2(1, 1)).a > -50000.0) discard;
                         }
                     }
+                }
+
+                if (uSceneOn == 1) {
+                    vec2 sz = vec2(textureSize(uScene, 0));
+                    float sd = texelFetch(uScene, ivec2(gl_FragCoord.xy / uViewport * sz), 0).r;
+                    if (exactDepth(-vViewZ) >= sd) discard; // something real is in front
                 }
 
                 vec3 base;
@@ -260,7 +279,7 @@ public final class FarRenderer {
                     col *= mix(1.0, 0.45, 1.0 - exp(-vWater * 0.07)); // deeper water is darker
                 }
                 float f = smoothstep(uFogStart, uFogEnd, dist);
-                fragColor = vec4(mix(col, uFogColor, f), 1.0);
+                fragColor = uAlphaFog == 1 ? vec4(col, 1.0 - f) : vec4(mix(col, uFogColor, f), 1.0);
                 gl_FragDepth = uDepthMode == 1 ? clamp(lodDepth(-vViewZ), 0.0, 1.0) : gl_FragCoord.z;
             }
             """;
@@ -475,13 +494,33 @@ public final class FarRenderer {
         float tod = level.getTimeOfDay(partialTick);
         float v = 1.0f - (Mth.cos(tod * (float) (Math.PI * 2.0)) * 2.0f + 0.2f);
         float light = (1.0f - Mth.clamp(v, 0f, 1f)) * 0.8f + 0.2f;
+        if (!level.dimensionType().hasSkyLight()) light = 0.8f; // The End: no day/night cycle
         float fogStart = Math.max(rd * 16f, far * FarConfig.fogStart / 100f);
         float minY = level.getMinBuildHeight() - (float) camY;
         float maxY = level.getMaxBuildHeight() + 64f - (float) camY;
         boolean cull = FarConfig.frustumCulling;
 
+        int blockyN = Math.min(FarConfig.blockyLevels, s.levels.length);
+        if (blockyN > 0 && !blockyBuilt) buildBlockyMesh();
+
+        boolean pack = ShaderCompat.packInUse();
+        boolean overlay = false;
+        int sceneDepthTex = 0;
+        int[] vp = new int[4];
+        GL11.glGetIntegerv(GL11.GL_VIEWPORT, vp);
+        if (pack && FarConfig.shaderMode == 0 && depthOk && s.overlay.isUsable()) {
+            // the pack's depth buffer is a texture attached to the framebuffer that is bound right now
+            int fb = GL11.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING);
+            if (fb != 0 && GL30.glGetFramebufferAttachmentParameteri(GL30.GL_DRAW_FRAMEBUFFER, GL30.GL_DEPTH_ATTACHMENT,
+                    GL30.GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE) == GL11.GL_TEXTURE) {
+                sceneDepthTex = GL30.glGetFramebufferAttachmentParameteri(GL30.GL_DRAW_FRAMEBUFFER, GL30.GL_DEPTH_ATTACHMENT,
+                        GL30.GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME);
+            }
+            if (sceneDepthTex != 0 && s.overlay.begin(vp[2], vp[3])) overlay = true;
+        }
+
         int[] prevDraw = null;
-        if (ShaderCompat.packInUse()) {
+        if (pack && !overlay) {
             int n = Math.max(1, Math.min(8, GL11.glGetInteger(GL20.GL_MAX_DRAW_BUFFERS)));
             prevDraw = new int[n];
             for (int i = 0; i < n; i++) prevDraw[i] = GL11.glGetInteger(GL20.GL_DRAW_BUFFER0 + i);
@@ -490,15 +529,18 @@ public final class FarRenderer {
             RenderSystem.colorMask(true, true, true, true);
         }
 
-        int blockyN = Math.min(FarConfig.blockyLevels, s.levels.length);
-        if (blockyN > 0 && !blockyBuilt) buildBlockyMesh();
-
         int prevProgram = GL11.glGetInteger(GL20.GL_CURRENT_PROGRAM);
         GlStateManager._activeTexture(GL13.GL_TEXTURE1);
         int prevTex1 = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
         GlStateManager._bindTexture(mask.texId());
         GlStateManager._activeTexture(GL13.GL_TEXTURE2);
         int prevTex2 = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
+        int prevTex3 = 0;
+        if (overlay) {
+            GlStateManager._activeTexture(GL13.GL_TEXTURE3);
+            prevTex3 = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
+            GlStateManager._bindTexture(sceneDepthTex);
+        }
         GlStateManager._activeTexture(GL13.GL_TEXTURE0);
 
         RenderSystem.enableDepthTest();
@@ -523,7 +565,13 @@ public final class FarRenderer {
             GL20.glUniform3f(u("uFogColor"), fc[0], fc[1], fc[2]);
             GL20.glUniform1f(u("uLight"), light);
 
-            GL20.glUniform1i(u("uDepthMode"), depthOk ? 1 : 0);
+            GL20.glUniform1i(u("uDepthMode"), depthOk && !overlay ? 1 : 0);
+            GL20.glUniform1i(u("uScene"), 3);
+            GL20.glUniform1i(u("uSceneOn"), overlay ? 1 : 0);
+            GL20.glUniform1i(u("uAlphaFog"), overlay ? 1 : 0);
+            GL20.glUniform2f(u("uViewport"), Math.max(1, vp[2]), Math.max(1, vp[3]));
+            GL20.glUniform1f(u("uVanillaFog"), Math.max(8f, rd * 16f - 8f));
+            GL20.glUniform1f(u("uSceneFar"), depthOk ? 0.99999f * vf : 1000f);
             if (depthOk) {
                 double k = vf / (double) (vf - vn);
                 float zMax, zs, cc;
@@ -545,6 +593,9 @@ public final class FarRenderer {
 
             int camCx = (int) Math.floor(camX / 16.0), camCz = (int) Math.floor(camZ / 16.0);
             boolean useMask = mask.trusted() >= 0;
+            // high above the ground vanilla fogs the terrain below away, so the LOD must be drawn there:
+            // do not cull tiles by "covered by vanilla" then (the shader still hides what vanilla really shows)
+            boolean high = camY - level.getSeaLevel() > rd * 16f * 0.45f;
             GL20.glUniform1i(u("uUseMask"), useMask ? 1 : 0);
             GL20.glUniform2i(u("uCamChunk"), camCx, camCz);
             GL20.glUniform2f(u("uCamFrac"), (float) (camX - camCx * 16.0), (float) (camZ - camCz * 16.0));
@@ -613,7 +664,7 @@ public final class FarRenderer {
                         vis = true;
                         if (cull) {
                             if (hole > 0f && x0 > -hole && x1 < hole && z0 > -hole && z1 < hole) vis = false; // inside finer area
-                            if (vis && useMask && li <= 2 && maskCovers(mask, camX, camZ, x0, x1, z0, z1)) vis = false; // vanilla covers it
+                            if (vis && useMask && !high && li <= 2 && maskCovers(mask, camX, camZ, x0, x1, z0, z1)) vis = false; // vanilla covers it
                             if (vis) {
                                 float nx = x0 > 0f ? x0 : (x1 < 0f ? -x1 : 0f);
                                 float nz = z0 > 0f ? z0 : (z1 < 0f ? -z1 : 0f);
@@ -633,8 +684,13 @@ public final class FarRenderer {
                 }
             }
         } finally {
+            if (overlay) s.overlay.end();
             GL30.glBindVertexArray(0);
             GL20.glUseProgram(prevProgram);
+            if (overlay) {
+                GlStateManager._activeTexture(GL13.GL_TEXTURE3);
+                GlStateManager._bindTexture(prevTex3);
+            }
             GlStateManager._activeTexture(GL13.GL_TEXTURE2);
             GlStateManager._bindTexture(prevTex2);
             GlStateManager._activeTexture(GL13.GL_TEXTURE1);

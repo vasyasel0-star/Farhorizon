@@ -4,7 +4,7 @@ import net.minecraftforge.common.ForgeConfigSpec;
 import net.minecraftforge.fml.event.config.ModConfigEvent;
 
 /**
- * Client config: config/farhorizon-client.toml. Also editable in-game: Mods -> Far Horizon -> Config.
+ * Клиентский конфиг: config/farhorizon-client.toml. Также настраивается в игре: Моды -> Far Horizon -> Настроить.
  * Worker/render threads read the volatile "baked" fields below, never the ForgeConfigSpec values directly.
  */
 public final class FarConfig {
@@ -18,6 +18,7 @@ public final class FarConfig {
     public static final ForgeConfigSpec.IntValue FOG_START;
     public static final ForgeConfigSpec.IntValue VANILLA_OVERLAP;
     public static final ForgeConfigSpec.BooleanValue READ_SAVED_CHUNKS;
+    public static final ForgeConfigSpec.BooleanValue GENERATE_FROM_SEED;
     public static final ForgeConfigSpec.BooleanValue DISK_CACHE;
     public static final ForgeConfigSpec.IntValue SAMPLES_PER_PASS;
     public static final ForgeConfigSpec.IntValue UPLOAD_ROWS;
@@ -28,66 +29,73 @@ public final class FarConfig {
     public static final ForgeConfigSpec.BooleanValue FILL_GAPS;
     public static final ForgeConfigSpec.IntValue BLOCKY_LEVELS;
     public static final ForgeConfigSpec.BooleanValue DEPTH_COMPRESS;
+    public static final ForgeConfigSpec.IntValue SHADER_MODE;
     public static final ForgeConfigSpec.IntValue SCAN_BUDGET_MS;
     public static final ForgeConfigSpec.IntValue SAVE_READS_PER_SEC;
 
     static {
         ForgeConfigSpec.Builder b = new ForgeConfigSpec.Builder();
-        ENABLED = b.comment("Master switch for the far terrain renderer (entity culling has its own switch).")
+        ENABLED = b.comment("Главный выключатель дальней земли (LOD). Отсечение сущностей включается отдельно.")
                 .define("enabled", true);
-        FAR_DISTANCE = b.comment("How far the LOD terrain is drawn, in chunks (16 blocks each).")
-                .defineInRange("lodDistanceChunks", 64, 16, 256);
-        LOD_BASE_RADIUS = b.comment("Radius in blocks of the sharpest LOD band (1-block cells). Every next band doubles the radius "
-                        + "and the cell size: 128 -> 1 block up to 128, 2 blocks up to 256, 4 blocks up to 512, 8 blocks up to 1024.")
+        FAR_DISTANCE = b.comment("Как далеко рисуется LOD, в чанках (1 чанк = 16 блоков). 1024 чанка = 16384 блока.")
+                .defineInRange("lodDistance", 1024, 16, 1024);
+        LOD_BASE_RADIUS = b.comment("Радиус самой чёткой полосы LOD в блоках (клетки по 1 блоку). Каждая следующая полоса вдвое дальше и вдвое грубее: "
+                        + "при 128 это 1 блок до 128, 2 блока до 256, 4 блока до 512, 8 блоков до 1024 и так далее.")
                 .defineInRange("lodBaseRadius", 128, 32, 256);
-        GRID_SIZE = b.comment("Clipmap texture size per LOD level (rounded to a multiple of 32). Bigger = sharper, more VRAM/CPU.")
+        GRID_SIZE = b.comment("Размер текстуры карты на каждый уровень LOD (кратно 32). Больше = больше запас подгрузки вокруг игрока, но больше видеопамяти.")
                 .defineInRange("gridSize", 512, 128, 512);
-        FRUSTUM_CULLING = b.comment("Skip terrain tiles outside the camera view / inside the vanilla area / beyond far distance.")
+        FRUSTUM_CULLING = b.comment("Не рисовать участки земли вне поля зрения, под ванильными чанками и дальше предела.")
                 .define("frustumCulling", true);
-        HEIGHT_BIAS = b.comment("Blocks LOD terrain is sunk per level to avoid z-fighting with vanilla chunks and coarser levels.")
+        HEIGHT_BIAS = b.comment("На сколько блоков LOD опущен вниз, чтобы не мерцать (z-fighting) с ванильными чанками.")
                 .defineInRange("heightBias", 2, 0, 8);
-        FOG_START = b.comment("Percent of far distance where LOD fog starts (blends the edge into the sky).")
+        FOG_START = b.comment("С какого процента дальности начинается туман на краю LOD.")
                 .defineInRange("fogStartPercent", 70, 0, 95);
-        VANILLA_OVERLAP = b.comment("Chunks of LOD terrain hidden under vanilla chunks (prevents gaps at the border).")
+        VANILLA_OVERLAP = b.comment("Сколько чанков LOD заходит под ванильные чанки (убирает щель на стыке).")
                 .defineInRange("vanillaOverlapChunks", 1, 0, 4);
-        READ_SAVED_CHUNKS = b.comment("Singleplayer only: read the real terrain of unloaded chunks from the world save (no chunk loading, no generation).")
+        READ_SAVED_CHUNKS = b.comment("Одиночная игра: читать настоящий рельеф выгруженных чанков из сохранения мира (чанки не загружаются и не генерируются).")
                 .define("readSavedChunks", true);
-        DISK_CACHE = b.comment("Store scanned terrain on disk (.minecraft/farhorizon/...) so distant land is visible immediately next time.")
+        GENERATE_FROM_SEED = b.comment("Одиночная игра: строить примерный LOD по сиду мира с помощью генератора (чанки при этом НЕ генерируются). "
+                        + "Благодаря этому LOD виден в новом мире и далеко за исследованной областью. Настоящие чанки потом заменяют примерные данные.")
+                .define("generateFromSeed", true);
+        DISK_CACHE = b.comment("Хранить LOD на диске (.minecraft/farhorizon/...), чтобы в следующий раз даль была видна сразу.")
                 .define("diskCache", true);
-        SAMPLES_PER_PASS = b.comment("Terrain samples computed per 25 ms worker pass. Lower = less CPU, slower fill of the horizon.")
+        SAMPLES_PER_PASS = b.comment("Сколько клеток LOD обрабатывается за проход фонового потока (раз в 25 мс). Меньше = меньше нагрузка на процессор, медленнее заполнение.")
                 .defineInRange("samplesPerPass", 4000, 500, 40000);
-        UPLOAD_ROWS = b.comment("GPU upload budget per frame: this many rows-worth of texels per level (strips are uploaded as small rectangles).")
+        UPLOAD_ROWS = b.comment("Бюджет загрузки в видеокарту за кадр (в строках текстуры на уровень). Меньше = плавнее кадры, дольше обновляется земля.")
                 .defineInRange("uploadRowsPerFrame", 64, 8, 256);
-        SHADER_COMPAT = b.comment("Draw the far terrain while a shader pack (Oculus/Iris) is active, into the pack's G-buffer.",
-                        "The look depends on the pack. If it looks wrong, turn this off: far terrain is then disabled while a pack is on.")
+        SHADER_COMPAT = b.comment("Рисовать LOD при включённом шейдерпаке (Oculus/Iris). Вид зависит от пака. Если выглядит плохо, выключи: тогда LOD с шейдерами не рисуется.")
                 .define("shaderCompat", true);
-        ENTITY_CULLING = b.comment("Skip rendering of living entities that are hidden behind solid blocks (like the Entity Culling mod).")
+        ENTITY_CULLING = b.comment("Не рисовать существ, спрятанных за твёрдыми блоками (как мод Entity Culling).")
                 .define("entityCulling", true);
-        ENTITY_CULL_RANGE = b.comment("Entities farther than this (blocks) are never occlusion-tested and render normally.")
+        ENTITY_CULL_RANGE = b.comment("Существа дальше этого расстояния (в блоках) не проверяются и рисуются как обычно.")
                 .defineInRange("entityCullRange", 64, 16, 128);
-        ENTITY_CULL_INTERVAL = b.comment("How often (ticks) an entity's visibility is re-checked. Lower = less pop-in, more CPU.")
+        ENTITY_CULL_INTERVAL = b.comment("Как часто (в тиках) перепроверяется видимость существа. Меньше = реже появление из ниоткуда, но больше нагрузка.")
                 .defineInRange("entityCullInterval", 3, 1, 20);
-        FILL_GAPS = b.comment("Show LOD terrain wherever vanilla chunks are not built yet (fast flight, teleport, join) instead of empty sky.")
+        FILL_GAPS = b.comment("Показывать LOD там, где ванильные чанки ещё не построены (быстрый полёт, телепорт, вход в мир), вместо пустого неба.")
                 .define("fillGaps", true);
-        BLOCKY_LEVELS = b.comment("How many of the nearest LOD levels are drawn as real block columns (flat tops + vertical walls, like normal blocks). "
-                        + "Level 0 = 1 block cells, level 1 = 2 blocks, level 2 = 4 blocks... Further levels stay smooth. 0 = everything smooth.")
+        BLOCKY_LEVELS = b.comment("Сколько ближних уровней LOD рисуется настоящими блочными столбиками (плоский верх и вертикальные стены). "
+                        + "Уровень 0 = клетки по 1 блоку, 1 = по 2, 2 = по 4 и так далее. Дальше LOD гладкий. 0 = всё гладкое.")
                 .defineInRange("blockyLevelCount", 4, 0, 8);
-        DEPTH_COMPRESS = b.comment("Shader packs: squeeze the LOD distance written to the depth buffer into the range the pack still renders "
-                        + "(prevents the pack's fog/blur from erasing distant LOD). Turn off if shadows/fog look wrong.")
+        DEPTH_COMPRESS = b.comment("Шейдеры: сжимать расстояние LOD в буфере глубины в диапазон, который шейдерпак ещё считает землёй "
+                        + "(иначе туман или размытие пака стирает дальний LOD). Выключи, если тени или туман выглядят неправильно.")
                 .define("shaderDepthCompress", true);
-        SCAN_BUDGET_MS = b.comment("Max milliseconds per tick the main thread spends scanning loaded chunks into the LOD store.")
+        SHADER_MODE = b.comment("Режим LOD с шейдерами. 0 = поверх шейдеров: LOD рисуется отдельно и накладывается на готовую картинку, "
+                        + "шейдерпак его не размывает и не затуманивает (рекомендуется). 1 = в буфер шейдерпака, как обычная земля.")
+                .defineInRange("shaderMode", 0, 0, 1);
+        SCAN_BUDGET_MS = b.comment("Максимум миллисекунд за тик, которые главный поток тратит на разбор загруженных чанков в LOD.")
                 .defineInRange("scanBudgetMs", 2, 1, 10);
-        SAVE_READS_PER_SEC = b.comment("Singleplayer: max chunks per second read from the save for LOD. Lower = less IO competition with chunk loading.")
+        SAVE_READS_PER_SEC = b.comment("Одиночная игра: максимум чанков в секунду, читаемых из сохранения для LOD. Меньше = меньше мешает загрузке настоящих чанков. "
+                        + "Режим «Прогрузить LOD» эту границу снимает.")
                 .defineInRange("saveReadsPerSec", 150, 10, 1000);
         SPEC = b.build();
     }
 
     // baked values (safe defaults before the config is loaded)
     public static volatile boolean enabled = true, frustumCulling = true, readSavedChunks = true, diskCache = true,
-            shaderCompat = true, entityCulling = true, fillGaps = true, shaderDepthCompress = true;
-    public static volatile int farDistance = 64, lodBaseRadius = 128, gridSize = 256, heightBias = 2, fogStart = 70,
+            shaderCompat = true, entityCulling = true, fillGaps = true, shaderDepthCompress = true, generateFromSeed = true;
+    public static volatile int farDistance = 1024, lodBaseRadius = 128, gridSize = 256, heightBias = 2, fogStart = 70,
             vanillaOverlap = 1, samplesPerPass = 4000, uploadRows = 64, entityCullRange = 64, entityCullInterval = 3,
-            scanBudgetMs = 2, saveReadsPerSec = 150, blockyLevels = 4;
+            scanBudgetMs = 2, saveReadsPerSec = 150, blockyLevels = 4, shaderMode = 0;
 
     private FarConfig() {}
 
@@ -106,6 +114,7 @@ public final class FarConfig {
             fogStart = FOG_START.get();
             vanillaOverlap = VANILLA_OVERLAP.get();
             readSavedChunks = READ_SAVED_CHUNKS.get();
+            generateFromSeed = GENERATE_FROM_SEED.get();
             diskCache = DISK_CACHE.get();
             samplesPerPass = SAMPLES_PER_PASS.get();
             uploadRows = UPLOAD_ROWS.get();
@@ -116,6 +125,7 @@ public final class FarConfig {
             fillGaps = FILL_GAPS.get();
             blockyLevels = BLOCKY_LEVELS.get();
             shaderDepthCompress = DEPTH_COMPRESS.get();
+            shaderMode = SHADER_MODE.get();
             scanBudgetMs = SCAN_BUDGET_MS.get();
             saveReadsPerSec = SAVE_READS_PER_SEC.get();
         } catch (IllegalStateException notLoadedYet) {

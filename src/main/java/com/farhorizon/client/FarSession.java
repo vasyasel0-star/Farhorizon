@@ -8,7 +8,9 @@ import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.ServerData;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.ChunkStatus;
 import net.minecraft.world.level.chunk.LevelChunk;
@@ -18,6 +20,8 @@ import org.joml.Matrix4f;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL13;
 
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -31,19 +35,22 @@ public final class FarSession {
     public final ClipLevel[] levels;
     public final ColumnStore store;
     public final CoverMask mask;
+    public final LodOverlay overlay = new LodOverlay();
     public final TerrainWorker worker;
     private final FarRenderer renderer;
     private final SaveLoader loader;
+    private final LodGenerator generator;
+    private final Path cacheDir;
     private final ConcurrentLinkedQueue<LevelChunk> scanQueue = new ConcurrentLinkedQueue<>();
     private final int res, levelCount;
-    private final boolean diskOn = FarConfig.diskCache, loaderOn = FarConfig.readSavedChunks;
+    private final boolean diskOn = FarConfig.diskCache, loaderOn = FarConfig.readSavedChunks, genOn = FarConfig.generateFromSeed;
 
     private int tickCount;
     private long[] sweepOrder;
     private int sweepRadius = -1, sweepCursor;
 
     private FarSession(ClientLevel level, int res, int levelCount, ColumnStore store, TerrainWorker worker,
-                       ClipLevel[] levels, FarRenderer renderer, SaveLoader loader, CoverMask mask) {
+                       ClipLevel[] levels, FarRenderer renderer, SaveLoader loader, LodGenerator generator, Path cacheDir, CoverMask mask) {
         this.level = level;
         this.mask = mask;
         this.res = res;
@@ -53,6 +60,8 @@ public final class FarSession {
         this.levels = levels;
         this.renderer = renderer;
         this.loader = loader;
+        this.generator = generator;
+        this.cacheDir = cacheDir;
     }
 
     public static FarSession create(ClientLevel level) {
@@ -91,21 +100,49 @@ public final class FarSession {
                 }
             }
         }
+        LodGenerator generator = null;
+        FarPreload.reset();
+        if (mc.getSingleplayerServer() != null) {
+            FarPreload.available = true;
+            if (FarConfig.generateFromSeed) {
+                try {
+                    GeneratorSampler gs = GeneratorSampler.create(level);
+                    if (gs != null) {
+                        generator = new LodGenerator(gs, store, worker, count, res);
+                        generator.start();
+                    }
+                } catch (Throwable t) {
+                    FarHorizon.LOGGER.error("Far Horizon: LOD generator failed to start", t);
+                    generator = null;
+                }
+            }
+        }
         FarHorizon.LOGGER.info("Far Horizon: session started (levels={}, grid={}, far={} chunks, saveLoader={}, cache={})",
                 count, res, FarConfig.farDistance, loader != null, dir);
-        return new FarSession(level, res, count, store, worker, levels, renderer, loader, mask);
+        return new FarSession(level, res, count, store, worker, levels, renderer, loader, generator, dir, mask);
     }
 
+    /**
+     * Unique id of the world for the cache folder. Uses the save FOLDER name plus the seed (the display name is not
+     * unique and non-latin names used to collapse into the same folder, mixing LODs of different worlds).
+     */
     private static String worldId(Minecraft mc) {
-        if (mc.getSingleplayerServer() != null) {
-            return "sp_" + sanitize(mc.getSingleplayerServer().getWorldData().getLevelName());
+        MinecraftServer srv = mc.getSingleplayerServer();
+        if (srv != null) {
+            String folder = srv.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize().getFileName().toString();
+            return "sp_" + sanitize(folder) + "_" + Long.toHexString(srv.overworld().getSeed());
         }
         ServerData sd = mc.getCurrentServer();
         return "mp_" + sanitize(sd != null ? sd.ip : "unknown");
     }
 
+    /** Safe file name; a hash of the original keeps different non-latin names apart. */
     private static String sanitize(String s) {
-        return s.replaceAll("[^A-Za-z0-9._-]", "_");
+        return s.replaceAll("[^A-Za-z0-9._-]", "_") + "_" + Integer.toHexString(s.hashCode());
+    }
+
+    public Path cacheDir() {
+        return cacheDir;
     }
 
     /** True when the config changed in a way that needs the session (GPU levels, worker, cache) rebuilt. */
@@ -114,7 +151,8 @@ public final class FarSession {
         return r != res
                 || FarConfig.levelCount(r) != levelCount
                 || FarConfig.diskCache != diskOn
-                || FarConfig.readSavedChunks != loaderOn;
+                || FarConfig.readSavedChunks != loaderOn
+                || FarConfig.generateFromSeed != genOn;
     }
 
     public void tick(Minecraft mc) {
@@ -137,6 +175,12 @@ public final class FarSession {
         int limit = Math.min(rd - FarConfig.vanillaOverlap - 1, CoverMask.S / 2 - 2);
         ChunkPos pc = mc.player.chunkPosition();
         mask.update(level, pc.x, pc.z, limit, FarConfig.fillGaps ? 25 : 0, tickCount);
+        FarPreload.vanillaRadiusBlocks = Math.max(0, (rd - FarConfig.vanillaOverlap) * 16);
+        // preload mode finishes by itself
+        if (FarPreload.turbo && FarPreload.genDone && FarPreload.saveQueue == 0 && worker.pending.get() == 0) {
+            FarPreload.turbo = false;
+            FarPreload.doneAtMillis = System.currentTimeMillis();
+        }
     }
 
     /** Chunk load/unload events queue the chunk here; a few are scanned per tick to avoid hitches. */
@@ -211,11 +255,41 @@ public final class FarSession {
     }
 
     public void close() {
+        close(true);
+    }
+
+    /** Stops everything and deletes this world's LOD cache from disk. */
+    public void closeAndWipe() {
+        close(false);
+        if (cacheDir == null) return;
+        try (java.util.stream.Stream<Path> walk = Files.walk(cacheDir)) {
+            walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                try {
+                    Files.deleteIfExists(p);
+                } catch (IOException ignored) {
+                }
+            });
+        } catch (IOException e) {
+            FarHorizon.LOGGER.warn("Far Horizon: could not fully delete {}", cacheDir, e);
+        }
+    }
+
+    private void close(boolean flush) {
+        FarPreload.reset();
         if (loader != null) loader.shutdown();
+        if (generator != null) generator.shutdown();
         worker.shutdown();
-        store.flushDirty();
+        try {
+            worker.join(1500);
+            if (generator != null) generator.join(500);
+            if (loader != null) loader.join(500);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
+        if (flush) store.flushDirty();
         for (ClipLevel l : levels) l.delete();
         mask.delete();
+        overlay.delete();
         renderer.delete();
         FarHorizon.LOGGER.info("Far Horizon: session closed");
     }
