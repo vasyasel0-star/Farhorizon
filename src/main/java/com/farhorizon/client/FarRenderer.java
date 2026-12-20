@@ -285,13 +285,14 @@ public final class FarRenderer {
             """;
 
     private final int res;
-    private int program, vao, vbo, ebo;
+    private int program, progDepth, progPlain, vao, vbo, ebo;
     private int vaoB, vboB, eboB;
     private int[] tileStart, tileStartB;
     private boolean blockyBuilt;
     private boolean ok;
 
-    private final java.util.HashMap<String, Integer> uni = new java.util.HashMap<>();
+    private final java.util.HashMap<String, Integer> uniDepth = new java.util.HashMap<>(), uniPlain = new java.util.HashMap<>();
+    private java.util.HashMap<String, Integer> uni = uniPlain;
     private final FloatBuffer mat = BufferUtils.createFloatBuffer(16);
 
     private int u(String name) {
@@ -333,19 +334,32 @@ public final class FarRenderer {
         return s;
     }
 
+    private static final String DEPTH_LINE = "gl_FragDepth = uDepthMode == 1 ? clamp(lodDepth(-vViewZ), 0.0, 1.0) : gl_FragCoord.z;";
+
+    private int link(int vs, String fsSrc) {
+        int fs = compileShader(GL20.GL_FRAGMENT_SHADER, fsSrc);
+        int pr = GL20.glCreateProgram();
+        GL20.glAttachShader(pr, vs);
+        GL20.glAttachShader(pr, fs);
+        GL20.glBindAttribLocation(pr, 0, "aGrid");
+        GL20.glLinkProgram(pr);
+        if (GL20.glGetProgrami(pr, GL20.GL_LINK_STATUS) == 0) {
+            throw new IllegalStateException("Program link error: " + GL20.glGetProgramInfoLog(pr, 4096));
+        }
+        GL20.glDeleteShader(fs);
+        return pr;
+    }
+
+    /**
+     * Two variants: with gl_FragDepth (shader-pack depth modes) and without it. A shader that writes gl_FragDepth
+     * loses early depth testing completely, so the plain variant (no pack) keeps it and skips shading hidden fragments.
+     */
     private void compile() {
         int vs = compileShader(GL20.GL_VERTEX_SHADER, VERT);
-        int fs = compileShader(GL20.GL_FRAGMENT_SHADER, FRAG);
-        program = GL20.glCreateProgram();
-        GL20.glAttachShader(program, vs);
-        GL20.glAttachShader(program, fs);
-        GL20.glBindAttribLocation(program, 0, "aGrid");
-        GL20.glLinkProgram(program);
-        if (GL20.glGetProgrami(program, GL20.GL_LINK_STATUS) == 0) {
-            throw new IllegalStateException("Program link error: " + GL20.glGetProgramInfoLog(program, 4096));
-        }
+        progDepth = link(vs, FRAG);
+        progPlain = link(vs, FRAG.replace(DEPTH_LINE, ""));
         GL20.glDeleteShader(vs);
-        GL20.glDeleteShader(fs);
+        program = progPlain;
     }
 
     private void buildMesh() {
@@ -550,6 +564,9 @@ public final class FarRenderer {
         RenderSystem.disableCull();
 
         try {
+            boolean wantDepth = depthOk && !overlay;
+            program = wantDepth ? progDepth : progPlain;
+            uni = wantDepth ? uniDepth : uniPlain;
             GL20.glUseProgram(program);
             GL30.glBindVertexArray(vao);
             GL20.glUniform1i(u("uData"), 0);
@@ -704,7 +721,8 @@ public final class FarRenderer {
     }
 
     public void delete() {
-        if (program != 0) GL20.glDeleteProgram(program);
+        if (progDepth != 0) GL20.glDeleteProgram(progDepth);
+        if (progPlain != 0) GL20.glDeleteProgram(progPlain);
         if (vao != 0) GL30.glDeleteVertexArrays(vao);
         if (vaoB != 0) GL30.glDeleteVertexArrays(vaoB);
         if (vboB != 0) GL15.glDeleteBuffers(vboB);
@@ -713,6 +731,6 @@ public final class FarRenderer {
         blockyBuilt = false;
         if (vbo != 0) GL15.glDeleteBuffers(vbo);
         if (ebo != 0) GL15.glDeleteBuffers(ebo);
-        program = vao = vbo = ebo = 0;
+        program = progDepth = progPlain = vao = vbo = ebo = 0;
     }
 }

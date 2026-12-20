@@ -9,6 +9,7 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.BiomeTags;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LevelHeightAccessor;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.Biomes;
@@ -25,6 +26,7 @@ public final class GeneratorSampler {
     private final RandomState randomState;
     private final LevelHeightAccessor access;
     private final int seaLevel;
+    private boolean end;
 
     private GeneratorSampler(ChunkGenerator gen, RandomState rs, LevelHeightAccessor access) {
         this.gen = gen;
@@ -39,7 +41,33 @@ public final class GeneratorSampler {
         ServerLevel sl = server.getLevel(clientLevel.dimension());
         if (sl == null) return null;
         ServerChunkCache cache = sl.getChunkSource();
-        return new GeneratorSampler(cache.getGenerator(), cache.randomState(), sl);
+        GeneratorSampler gs = new GeneratorSampler(cache.getGenerator(), cache.randomState(), sl);
+        gs.end = clientLevel.dimension() == Level.END;
+        return gs;
+    }
+
+    public boolean isEnd() {
+        return end;
+    }
+
+    /**
+     * Samples a cell whose corner is (x0, z0) and which is `cell` blocks wide. With sub > 1 the highest of sub x sub
+     * points wins, so small floating islands are not lost in coarse cells.
+     */
+    public long sample(int x0, int z0, int cell, int sub) {
+        if (sub <= 1) return sample(x0 + cell / 2, z0 + cell / 2);
+        long best = 0L;
+        int bestH = Integer.MIN_VALUE;
+        for (int i = 0; i < sub; i++) {
+            for (int j = 0; j < sub; j++) {
+                long v = sample(x0 + (int) ((i + 0.5) * cell / sub), z0 + (int) ((j + 0.5) * cell / sub));
+                if (v != 0L && ColumnStore.height(v) > bestH) {
+                    best = v;
+                    bestH = ColumnStore.height(v);
+                }
+            }
+        }
+        return best;
     }
 
     /** @return packed ColumnStore value or 0 when there is nothing to draw (void). */

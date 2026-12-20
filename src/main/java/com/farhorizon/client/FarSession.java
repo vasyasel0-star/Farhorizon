@@ -227,7 +227,7 @@ public final class FarSession {
             worker.camZ = p.z;
 
             // apply worker results with a time budget; the rest simply waits for the next frame
-            long deadline = System.nanoTime() + 1_500_000L;
+            long deadline = System.nanoTime() + (FarPreload.turbo ? 6_000_000L : worker.pending.get() > 50_000 ? 3_000_000L : 1_500_000L);
             TerrainWorker.Batch bt;
             while (System.nanoTime() < deadline && (bt = worker.out.poll()) != null) {
                 for (int i = 0, o = 0; i < bt.n; i++, o += 4) {

@@ -32,6 +32,7 @@ public final class FarConfig {
     public static final ForgeConfigSpec.IntValue SHADER_MODE;
     public static final ForgeConfigSpec.IntValue SCAN_BUDGET_MS;
     public static final ForgeConfigSpec.IntValue SAVE_READS_PER_SEC;
+    public static final ForgeConfigSpec.IntValue LOD_THREADS;
 
     static {
         ForgeConfigSpec.Builder b = new ForgeConfigSpec.Builder();
@@ -60,9 +61,9 @@ public final class FarConfig {
         DISK_CACHE = b.comment("Хранить LOD на диске (.minecraft/farhorizon/...), чтобы в следующий раз даль была видна сразу.")
                 .define("diskCache", true);
         SAMPLES_PER_PASS = b.comment("Сколько клеток LOD обрабатывается за проход фонового потока (раз в 25 мс). Меньше = меньше нагрузка на процессор, медленнее заполнение.")
-                .defineInRange("samplesPerPass", 4000, 500, 40000);
+                .defineInRange("samplesPerPass", 16000, 500, 40000);
         UPLOAD_ROWS = b.comment("Бюджет загрузки в видеокарту за кадр (в строках текстуры на уровень). Меньше = плавнее кадры, дольше обновляется земля.")
-                .defineInRange("uploadRowsPerFrame", 64, 8, 256);
+                .defineInRange("uploadRowsPerFrame", 96, 8, 256);
         SHADER_COMPAT = b.comment("Рисовать LOD при включённом шейдерпаке (Oculus/Iris). Вид зависит от пака. Если выглядит плохо, выключи: тогда LOD с шейдерами не рисуется.")
                 .define("shaderCompat", true);
         ENTITY_CULLING = b.comment("Не рисовать существ, спрятанных за твёрдыми блоками (как мод Entity Culling).")
@@ -75,7 +76,7 @@ public final class FarConfig {
                 .define("fillGaps", true);
         BLOCKY_LEVELS = b.comment("Сколько ближних уровней LOD рисуется настоящими блочными столбиками (плоский верх и вертикальные стены). "
                         + "Уровень 0 = клетки по 1 блоку, 1 = по 2, 2 = по 4 и так далее. Дальше LOD гладкий. 0 = всё гладкое.")
-                .defineInRange("blockyLevelCount", 4, 0, 8);
+                .defineInRange("blockyLevelCount", 3, 0, 8);
         DEPTH_COMPRESS = b.comment("Шейдеры: сжимать расстояние LOD в буфере глубины в диапазон, который шейдерпак ещё считает землёй "
                         + "(иначе туман или размытие пака стирает дальний LOD). Выключи, если тени или туман выглядят неправильно.")
                 .define("shaderDepthCompress", true);
@@ -86,7 +87,9 @@ public final class FarConfig {
                 .defineInRange("scanBudgetMs", 2, 1, 10);
         SAVE_READS_PER_SEC = b.comment("Одиночная игра: максимум чанков в секунду, читаемых из сохранения для LOD. Меньше = меньше мешает загрузке настоящих чанков. "
                         + "Режим «Прогрузить LOD» эту границу снимает.")
-                .defineInRange("saveReadsPerSec", 150, 10, 1000);
+                .defineInRange("saveReadsPerSec", 600, 10, 5000);
+        LOD_THREADS = b.comment("Сколько потоков строит LOD по сиду мира (0 = автоматически: половина ядер процессора, от 2 до 6). Больше = быстрее прогрузка, но выше нагрузка на процессор.")
+                .defineInRange("lodThreads", 0, 0, 12);
         SPEC = b.build();
     }
 
@@ -94,8 +97,8 @@ public final class FarConfig {
     public static volatile boolean enabled = true, frustumCulling = true, readSavedChunks = true, diskCache = true,
             shaderCompat = true, entityCulling = true, fillGaps = true, shaderDepthCompress = true, generateFromSeed = true;
     public static volatile int farDistance = 1024, lodBaseRadius = 128, gridSize = 256, heightBias = 2, fogStart = 70,
-            vanillaOverlap = 1, samplesPerPass = 4000, uploadRows = 64, entityCullRange = 64, entityCullInterval = 3,
-            scanBudgetMs = 2, saveReadsPerSec = 150, blockyLevels = 4, shaderMode = 0;
+            vanillaOverlap = 1, samplesPerPass = 16000, uploadRows = 96, lodThreads = 0, entityCullRange = 64, entityCullInterval = 3,
+            scanBudgetMs = 2, saveReadsPerSec = 600, blockyLevels = 3, shaderMode = 0;
 
     private FarConfig() {}
 
@@ -128,6 +131,7 @@ public final class FarConfig {
             shaderMode = SHADER_MODE.get();
             scanBudgetMs = SCAN_BUDGET_MS.get();
             saveReadsPerSec = SAVE_READS_PER_SEC.get();
+            lodThreads = LOD_THREADS.get();
         } catch (IllegalStateException notLoadedYet) {
             // keep defaults
         }

@@ -4,8 +4,12 @@ import com.farhorizon.FarHorizon;
 
 import java.io.*;
 import java.nio.file.*;
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.zip.Deflater;
 import java.util.zip.DeflaterOutputStream;
 import java.util.zip.InflaterInputStream;
 
@@ -47,6 +51,8 @@ public final class ColumnStore {
     }
 
     public static final long APPROX = 1L << 59;
+    /** "Sampled, nothing to draw here" (void). Remembered so it is never sampled again. Treated as unknown by the renderer. */
+    public static final long VOID = (1L << 60) | APPROX;
 
     public static boolean isApprox(long v) {
         return (v & APPROX) != 0L;
@@ -110,7 +116,29 @@ public final class ColumnStore {
     }
 
     private Region region(int level, int rx, int rz) {
-        return regions.computeIfAbsent(new RKey(level, rx, rz), k -> load(k));
+        RKey k = new RKey(level, rx, rz);
+        Region r = regions.get(k);
+        if (r != null) return r;
+        Region n = load(k); // disk read happens OUTSIDE the map lock, so other threads are never blocked by it
+        Region prev = regions.putIfAbsent(k, n);
+        return prev != null ? prev : n;
+    }
+
+    /** Reads every saved region of the clipmap windows around the camera in parallel (call from a background thread). */
+    public void preload(double camX, double camZ, int res, int levels) {
+        if (dir == null) return;
+        List<RKey> keys = new ArrayList<>();
+        for (int li = 0; li < levels; li++) {
+            long cell = 1L << li;
+            long x0 = Math.floorDiv((long) Math.floor(camX), cell) - res / 2, z0 = Math.floorDiv((long) Math.floor(camZ), cell) - res / 2;
+            for (long rz = z0 >> 6; rz <= (z0 + res) >> 6; rz++) {
+                for (long rx = x0 >> 6; rx <= (x0 + res) >> 6; rx++) {
+                    RKey k = new RKey(li, (int) rx, (int) rz);
+                    if (Files.exists(file(k))) keys.add(k);
+                }
+            }
+        }
+        keys.parallelStream().forEach(k -> region(k.level(), k.rx(), k.rz()));
     }
 
     /** @return packed value, or 0 if unknown. */
@@ -151,9 +179,12 @@ public final class ColumnStore {
         if (dir == null) return r;
         Path f = file(k);
         if (!Files.exists(f)) return r;
-        try (DataInputStream in = new DataInputStream(new BufferedInputStream(new InflaterInputStream(Files.newInputStream(f))))) {
-            if (in.readInt() != MAGIC) return new Region();
-            for (int i = 0; i < r.data.length; i++) r.data[i] = in.readLong();
+        try (InputStream in = new InflaterInputStream(new BufferedInputStream(Files.newInputStream(f), 1 << 16))) {
+            byte[] raw = in.readAllBytes();
+            if (raw.length < 4 + RS * RS * 8) return new Region();
+            ByteBuffer bb = ByteBuffer.wrap(raw);
+            if (bb.getInt() != MAGIC) return new Region();
+            bb.asLongBuffer().get(r.data);
         } catch (IOException e) {
             FarHorizon.LOGGER.warn("Far Horizon: failed to read {}", f, e);
             return new Region();
@@ -165,12 +196,20 @@ public final class ColumnStore {
         if (dir == null) return;
         Path f = file(k);
         Path tmp = f.resolveSibling(f.getFileName() + ".tmp");
-        try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(new DeflaterOutputStream(Files.newOutputStream(tmp))))) {
-            out.writeInt(MAGIC);
-            for (long v : r.data) out.writeLong(v);
+        ByteBuffer bb = ByteBuffer.allocate(4 + RS * RS * 8);
+        bb.putInt(MAGIC);
+        synchronized (r) {
+            bb.asLongBuffer().put(r.data);
+        }
+        bb.position(0);
+        Deflater def = new Deflater(Deflater.BEST_SPEED);
+        try (OutputStream out = new DeflaterOutputStream(new BufferedOutputStream(Files.newOutputStream(tmp), 1 << 16), def)) {
+            out.write(bb.array(), 0, bb.capacity());
         } catch (IOException e) {
             FarHorizon.LOGGER.warn("Far Horizon: failed to write {}", f, e);
             return;
+        } finally {
+            def.end();
         }
         try {
             Files.move(tmp, f, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);

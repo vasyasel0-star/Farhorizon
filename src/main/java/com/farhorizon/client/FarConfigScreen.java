@@ -91,7 +91,7 @@ public final class FarConfigScreen extends Screen {
                 y += step;
                 addRenderableWidget(toggle(xl, y, w, "Кэш на диске", FarConfig.DISK_CACHE,
                         "Сохранять LOD на диск (папка farhorizon в папке игры), чтобы в следующий раз даль была видна сразу. У каждого мира свой кэш."));
-                addRenderableWidget(new IntSlider(xr, y, w, "Чтений сохранения", " /с", 10, 1000, 10, FarConfig.SAVE_READS_PER_SEC,
+                addRenderableWidget(new IntSlider(xr, y, w, "Чтений сохранения", " /с", 10, 5000, 50, FarConfig.SAVE_READS_PER_SEC,
                         "Максимум чанков в секунду, читаемых из сохранения в обычном режиме. Меньше = меньше мешает загрузке настоящих чанков. "
                                 + "Кнопка «Прогрузить LOD» эту границу снимает."));
                 y += step + 4;

@@ -97,17 +97,22 @@ public final class TerrainWorker extends Thread {
     @Override
     public void run() {
         long lastFlush = System.currentTimeMillis();
+        try {
+            store.preload(camX, camZ, res, levels); // saved LOD of this world appears at once
+        } catch (Throwable t) {
+            FarHorizon.LOGGER.warn("Far Horizon: cache preload failed", t);
+        }
         while (!stop) {
             try {
-                if (FarConfig.enabled && pending.get() < 60_000) pass();
+                if (FarConfig.enabled && pending.get() < 120_000) pass();
                 long now = System.currentTimeMillis();
-                if (now - lastFlush > 20_000) {
+                if (now - lastFlush > 10_000) {
                     lastFlush = now;
                     store.flushDirty();
                     store.evictFar(camX, camZ, res);
                     rd.reset();
                 }
-                Thread.sleep(25);
+                Thread.sleep(invalidCells.isEmpty() ? 25 : 8);
             } catch (InterruptedException e) {
                 break;
             } catch (Throwable t) {
@@ -135,7 +140,7 @@ public final class TerrainWorker extends Thread {
         long v = rd.get(li, (int) ccx, (int) ccz);
         int water = 0;
         float r = 0f, g = 0f, h = UNKNOWN;
-        if (v != 0L) {
+        if (v != 0L && v != ColumnStore.VOID) {
             r = (float) ColumnStore.rgb(v);
             g = (float) ColumnStore.side(v);
             water = ColumnStore.water(v) & 255;
@@ -165,7 +170,7 @@ public final class TerrainWorker extends Thread {
     private void drainInvalidations() {
         Long k;
         int cnt = 0;
-        while ((k = invalidCells.poll()) != null && cnt++ < 30000) {
+        while ((k = invalidCells.poll()) != null && cnt++ < 60000) {
             int li = (int) (k >>> 56);
             long x = (k << 8) >> 36, z = (k << 36) >> 36;
             if (li >= levels) continue;
