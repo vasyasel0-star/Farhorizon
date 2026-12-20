@@ -158,6 +158,7 @@ public final class FarSession {
     public void tick(Minecraft mc) {
         if (mc.player == null) return;
         tickCount++;
+        LoadGovernor.update();
         worker.camX = mc.player.getX();
         worker.camZ = mc.player.getZ();
 
@@ -218,6 +219,7 @@ public final class FarSession {
     /** Called from the render thread at the right render stage. */
     public void render(Matrix4f view, Matrix4f proj, Camera cam, float partialTick) {
         // We bind our own textures; put the texture state back afterwards (matters when a shader pack is active).
+        LoadGovernor.frame();
         int prevActive = GL11.glGetInteger(GL13.GL_ACTIVE_TEXTURE);
         GlStateManager._activeTexture(GL13.GL_TEXTURE0);
         int prevTex = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);

@@ -183,13 +183,16 @@ public final class SaveLoader extends Thread {
             return;
         }
 
+        long t0 = System.nanoTime();
         long[] cols = readChunk(cx, cz);
         doneLevel.put(key, (byte) f);
         if (cols != null && LodWriter.writeChunk(store, cx, cz, cols, f, levels - 1)) worker.invalidateChunk(cx, cz);
         // normal mode: do not flood the integrated server's IO worker (shared with real chunk loading);
         // "preload" mode runs at full speed
-        if (!FarPreload.turbo) Thread.sleep(Math.max(1, 1000 / Math.max(1, FarConfig.saveReadsPerSec)));
-        else Thread.yield();
+        if (!FarPreload.turbo) {
+            LoadGovernor.pace(System.nanoTime() - t0);
+            Thread.sleep(Math.max(1, 1000 / Math.max(1, FarConfig.saveReadsPerSec)));
+        } else Thread.yield();
     }
 
     /** @return 256 packed columns, or null if the chunk is not in the save / not fully generated / unreadable. */

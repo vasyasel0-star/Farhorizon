@@ -33,16 +33,18 @@ public final class FarConfig {
     public static final ForgeConfigSpec.IntValue SCAN_BUDGET_MS;
     public static final ForgeConfigSpec.IntValue SAVE_READS_PER_SEC;
     public static final ForgeConfigSpec.IntValue LOD_THREADS;
+    public static final ForgeConfigSpec.IntValue CPU_PERCENT;
+    public static final ForgeConfigSpec.BooleanValue ADAPTIVE_LOAD;
 
     static {
         ForgeConfigSpec.Builder b = new ForgeConfigSpec.Builder();
         ENABLED = b.comment("Главный выключатель дальней земли (LOD). Отсечение сущностей включается отдельно.")
                 .define("enabled", true);
         FAR_DISTANCE = b.comment("Как далеко рисуется LOD, в чанках (1 чанк = 16 блоков). 1024 чанка = 16384 блока.")
-                .defineInRange("lodDistance", 1024, 16, 1024);
+                .defineInRange("lodRangeChunks", 256, 16, 1024);
         LOD_BASE_RADIUS = b.comment("Радиус самой чёткой полосы LOD в блоках (клетки по 1 блоку). Каждая следующая полоса вдвое дальше и вдвое грубее: "
                         + "при 128 это 1 блок до 128, 2 блока до 256, 4 блока до 512, 8 блоков до 1024 и так далее.")
-                .defineInRange("lodBaseRadius", 128, 32, 256);
+                .defineInRange("lodSharpRadius", 192, 32, 256);
         GRID_SIZE = b.comment("Размер текстуры карты на каждый уровень LOD (кратно 32). Больше = больше запас подгрузки вокруг игрока, но больше видеопамяти.")
                 .defineInRange("gridSize", 512, 128, 512);
         FRUSTUM_CULLING = b.comment("Не рисовать участки земли вне поля зрения, под ванильными чанками и дальше предела.")
@@ -87,18 +89,22 @@ public final class FarConfig {
                 .defineInRange("scanBudgetMs", 2, 1, 10);
         SAVE_READS_PER_SEC = b.comment("Одиночная игра: максимум чанков в секунду, читаемых из сохранения для LOD. Меньше = меньше мешает загрузке настоящих чанков. "
                         + "Режим «Прогрузить LOD» эту границу снимает.")
-                .defineInRange("saveReadsPerSec", 600, 10, 5000);
+                .defineInRange("saveReadsPerSec", 300, 10, 5000);
+        CPU_PERCENT = b.comment("Сколько времени (в процентах) каждый фоновый поток LOD может быть занят. Остальное он спит. Меньше = меньше нагрузка на процессор, дольше строится LOD. Кнопка «Прогрузить LOD» это ограничение снимает.")
+                .defineInRange("cpuPercent", 50, 10, 100);
+        ADAPTIVE_LOAD = b.comment("Сам снижать фоновую нагрузку, когда FPS заметно падает (и возвращать, когда FPS восстанавливается).")
+                .define("adaptiveLoad", true);
         LOD_THREADS = b.comment("Сколько потоков строит LOD по сиду мира (0 = автоматически: половина ядер процессора, от 2 до 6). Больше = быстрее прогрузка, но выше нагрузка на процессор.")
                 .defineInRange("lodThreads", 0, 0, 12);
         SPEC = b.build();
     }
 
     // baked values (safe defaults before the config is loaded)
-    public static volatile boolean enabled = true, frustumCulling = true, readSavedChunks = true, diskCache = true,
+    public static volatile boolean adaptiveLoad = true, enabled = true, frustumCulling = true, readSavedChunks = true, diskCache = true,
             shaderCompat = true, entityCulling = true, fillGaps = true, shaderDepthCompress = true, generateFromSeed = true;
-    public static volatile int farDistance = 1024, lodBaseRadius = 128, gridSize = 256, heightBias = 2, fogStart = 70,
-            vanillaOverlap = 1, samplesPerPass = 16000, uploadRows = 96, lodThreads = 0, entityCullRange = 64, entityCullInterval = 3,
-            scanBudgetMs = 2, saveReadsPerSec = 600, blockyLevels = 3, shaderMode = 0;
+    public static volatile int farDistance = 256, lodBaseRadius = 192, gridSize = 256, heightBias = 2, fogStart = 70,
+            vanillaOverlap = 1, samplesPerPass = 16000, uploadRows = 96, lodThreads = 0, cpuPercent = 50, entityCullRange = 64, entityCullInterval = 3,
+            scanBudgetMs = 2, saveReadsPerSec = 300, blockyLevels = 3, shaderMode = 0;
 
     private FarConfig() {}
 
@@ -132,6 +138,8 @@ public final class FarConfig {
             scanBudgetMs = SCAN_BUDGET_MS.get();
             saveReadsPerSec = SAVE_READS_PER_SEC.get();
             lodThreads = LOD_THREADS.get();
+            cpuPercent = CPU_PERCENT.get();
+            adaptiveLoad = ADAPTIVE_LOAD.get();
         } catch (IllegalStateException notLoadedYet) {
             // keep defaults
         }

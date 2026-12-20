@@ -50,6 +50,47 @@ public final class GeneratorSampler {
         return end;
     }
 
+    /** Per-thread direct-mapped cache of lattice samples (neighbouring cells share lattice points). */
+    public static final class Cache {
+        final long[] keys = new long[1 << 15], vals = new long[1 << 15];
+
+        public Cache() {
+            java.util.Arrays.fill(keys, Long.MIN_VALUE);
+        }
+    }
+
+    private long lattice(Cache c, int li, long i, long j, int step) {
+        long key = ((i & 0x3FFFFFFL) << 36) | ((j & 0x3FFFFFFL) << 10) | li;
+        int h = (int) ((key * -7046029254386353131L) >>> 49);
+        if (c.keys[h] == key) return c.vals[h];
+        long v = sample((int) (i * step), (int) (j * step));
+        c.keys[h] = key;
+        c.vals[h] = v;
+        return v;
+    }
+
+    /**
+     * Approximate cell value from a sparse lattice with bilinear height: terrain noise is smooth at 4 blocks anyway, so
+     * cells under 4 blocks use a 4-block lattice, far cells (8+ blocks) use a lattice of twice the cell size.
+     * Costs 1/16 .. 1/4 of the generator calls of sampling every cell. The End keeps exact sampling (small islands).
+     */
+    public long sampleCell(int x0, int z0, int cell, int sub, int li, Cache c) {
+        int step = li <= 1 ? 4 : li >= 3 ? cell * 2 : 0;
+        if (end || step == 0) return sample(x0, z0, cell, sub);
+        double u = (x0 + cell * 0.5) / step, w = (z0 + cell * 0.5) / step;
+        long i = (long) Math.floor(u), j = (long) Math.floor(w);
+        double fx = u - i, fz = w - j;
+        long a = lattice(c, li, i, j, step), b = lattice(c, li, i + 1, j, step);
+        long d = lattice(c, li, i, j + 1, step), e = lattice(c, li, i + 1, j + 1, step);
+        long near = fz < 0.5 ? (fx < 0.5 ? a : b) : (fx < 0.5 ? d : e);
+        if (near == 0L) return 0L;
+        if (a == 0L || b == 0L || d == 0L || e == 0L) return near;
+        double h0 = ColumnStore.height(a) * (1 - fx) + ColumnStore.height(b) * fx;
+        double h1 = ColumnStore.height(d) * (1 - fx) + ColumnStore.height(e) * fx;
+        int hh = (int) Math.round(h0 * (1 - fz) + h1 * fz);
+        return ColumnStore.pack(ColumnStore.rgb(near), ColumnStore.side(near), hh, ColumnStore.water(near));
+    }
+
     /**
      * Samples a cell whose corner is (x0, z0) and which is `cell` blocks wide. With sub > 1 the highest of sub x sub
      * points wins, so small floating islands are not lost in coarse cells.

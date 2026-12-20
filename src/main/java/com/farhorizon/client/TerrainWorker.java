@@ -41,9 +41,12 @@ public final class TerrainWorker extends Thread {
     private final int levels, res;
     private final long[][] owner;
     private final long[] curBaseX, curBaseZ, lastBaseX, lastBaseZ;
-    private final boolean[] need;
+    private final boolean[] full;
+    private final int[] fullPos;
+    private final java.util.List<java.util.ArrayDeque<long[]>> rects = new java.util.ArrayList<>();
     private final int[] order;
     private volatile boolean stop;
+    private volatile boolean busy;
     private Batch cur = new Batch();
 
     public TerrainWorker(ColumnStore store, int levels, int res) {
@@ -59,8 +62,9 @@ public final class TerrainWorker extends Thread {
         this.curBaseZ = new long[levels];
         this.lastBaseX = new long[levels];
         this.lastBaseZ = new long[levels];
-        this.need = new boolean[levels];
-        Arrays.fill(need, true);
+        this.full = new boolean[levels];
+        this.fullPos = new int[levels];
+        for (int i = 0; i < levels; i++) rects.add(new java.util.ArrayDeque<>());
         Arrays.fill(lastBaseX, Long.MIN_VALUE);
         this.order = buildOrder(res);
     }
@@ -112,7 +116,7 @@ public final class TerrainWorker extends Thread {
                     store.evictFar(camX, camZ, res);
                     rd.reset();
                 }
-                Thread.sleep(invalidCells.isEmpty() ? 25 : 8);
+                Thread.sleep(busy ? 8 : 25);
             } catch (InterruptedException e) {
                 break;
             } catch (Throwable t) {
@@ -196,40 +200,103 @@ public final class TerrainWorker extends Thread {
         }
     }
 
+    /** Cells that became visible when a level's window moved from (oX,oZ) to (nX,nZ): at most two thin strips. */
+    private void addStrips(int li, long oX, long oZ, long nX, long nZ) {
+        java.util.ArrayDeque<long[]> q = rects.get(li);
+        if (q.size() > 256) { // far behind: simply rebuild the whole window
+            q.clear();
+            full[li] = true;
+            fullPos[li] = 0;
+            return;
+        }
+        // rect = {x0, x1, z0, z1, curX, curZ}
+        if (nX > oX) q.add(new long[]{oX + res, nX + res, nZ, nZ + res, oX + res, nZ});
+        else if (nX < oX) q.add(new long[]{nX, oX, nZ, nZ + res, nX, nZ});
+        if (nZ > oZ) q.add(new long[]{nX, nX + res, oZ + res, nZ + res, nX, oZ + res});
+        else if (nZ < oZ) q.add(new long[]{nX, nX + res, nZ, oZ, nX, nZ});
+    }
+
+    /** Emits the queued strip cells (only those still inside the window and not yet owned) within the budget. */
+    private void drainRects(int li, int budget) {
+        java.util.ArrayDeque<long[]> q = rects.get(li);
+        long bx = curBaseX[li], bz = curBaseZ[li];
+        long[] own = owner[li];
+        while (budget > 0 && !q.isEmpty()) {
+            long[] r = q.peekFirst();
+            while (r[5] < r[3]) {
+                long z = r[5];
+                if (z >= bz && z < bz + res) {
+                    while (r[4] < r[1]) {
+                        long x = r[4]++;
+                        if (x < bx || x >= bx + res) continue;
+                        int idx = (int) (Math.floorMod(x, (long) res) + Math.floorMod(z, (long) res) * res);
+                        if (own[idx] == ((x << 32) ^ (z & 0xFFFFFFFFL))) continue;
+                        emit(li, x, z);
+                        if (--budget <= 0) return;
+                    }
+                }
+                r[4] = r[0];
+                r[5]++;
+            }
+            q.pollFirst();
+        }
+    }
+
+    /** Fills a whole window (first start, teleport): nearest cells first, resumable. */
+    private void scanFull(int li, int perLevel) {
+        long baseX = curBaseX[li], baseZ = curBaseZ[li];
+        long[] own = owner[li];
+        int done = 0, k = fullPos[li];
+        for (; k < order.length; k++) {
+            int o = order[k];
+            long ccx = baseX + (o % res), ccz = baseZ + (o / res);
+            int idx = (int) (Math.floorMod(ccx, (long) res) + Math.floorMod(ccz, (long) res) * res);
+            if (own[idx] == ((ccx << 32) ^ (ccz & 0xFFFFFFFFL))) continue;
+            emit(li, ccx, ccz);
+            if (++done >= perLevel) {
+                k++;
+                break;
+            }
+        }
+        fullPos[li] = k;
+        if (k >= order.length) full[li] = false;
+    }
+
+    private boolean hasWork() {
+        for (int i = 0; i < levels; i++) if (full[i] || !rects.get(i).isEmpty()) return true;
+        return !invalidCells.isEmpty();
+    }
+
     private void pass() {
         double cx = camX, cz = camZ;
         for (int li = 0; li < levels; li++) {
             long cell = 1L << li;
-            curBaseX[li] = Math.floorDiv((long) Math.floor(cx), cell) - res / 2;
-            curBaseZ[li] = Math.floorDiv((long) Math.floor(cz), cell) - res / 2;
-            if (curBaseX[li] != lastBaseX[li] || curBaseZ[li] != lastBaseZ[li]) {
-                lastBaseX[li] = curBaseX[li];
-                lastBaseZ[li] = curBaseZ[li];
-                need[li] = true;
+            long nX = Math.floorDiv((long) Math.floor(cx), cell) - res / 2;
+            long nZ = Math.floorDiv((long) Math.floor(cz), cell) - res / 2;
+            long oX = lastBaseX[li], oZ = lastBaseZ[li];
+            curBaseX[li] = nX;
+            curBaseZ[li] = nZ;
+            if (nX == oX && nZ == oZ) continue;
+            lastBaseX[li] = nX;
+            lastBaseZ[li] = nZ;
+            if (oX == Long.MIN_VALUE || Math.abs(nX - oX) >= res || Math.abs(nZ - oZ) >= res) {
+                full[li] = true; // first window or teleport
+                fullPos[li] = 0;
+                rects.get(li).clear();
+            } else if (full[li]) {
+                fullPos[li] = 0; // the order is relative to the window, so restart the (rare) full scan
+            } else {
+                addStrips(li, oX, oZ, nX, nZ);
             }
         }
         drainInvalidations();
 
         int perLevel = Math.max(500, FarConfig.samplesPerPass * 4 / levels);
         for (int li = 0; li < levels; li++) {
-            if (!need[li]) continue;
-            long baseX = curBaseX[li], baseZ = curBaseZ[li];
-            long[] own = owner[li];
-            int done = 0;
-            boolean complete = true;
-            for (int k = 0; k < order.length; k++) {
-                int o = order[k];
-                long ccx = baseX + (o % res), ccz = baseZ + (o / res);
-                int idx = (int) (Math.floorMod(ccx, (long) res) + Math.floorMod(ccz, (long) res) * res);
-                if (own[idx] == ((ccx << 32) ^ (ccz & 0xFFFFFFFFL))) continue;
-                emit(li, ccx, ccz);
-                if (++done >= perLevel) {
-                    complete = false;
-                    break;
-                }
-            }
-            if (complete) need[li] = false;
+            if (full[li]) scanFull(li, perLevel);
+            else drainRects(li, perLevel);
         }
         publish();
+        busy = hasWork();
     }
 }

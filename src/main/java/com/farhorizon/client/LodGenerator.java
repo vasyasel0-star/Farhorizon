@@ -15,6 +15,7 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
  */
 public final class LodGenerator extends Thread {
     private static final int BATCH = 96;
+    private static final int MARGIN = 16;
 
     private static final class Plan {
         final int h, in, anchorCx, anchorCz, start, end;
@@ -43,6 +44,7 @@ public final class LodGenerator extends Thread {
     private final int[] ringStart;  // first index of every ring
     private final AtomicReferenceArray<Plan> plans;
     private volatile Thread[] pool = new Thread[0];
+    private volatile double lookX, lookZ; // predicted movement over the next few seconds (blocks)
     private volatile boolean stop;
 
     public LodGenerator(GeneratorSampler g, ColumnStore store, TerrainWorker worker, int levels, int res) {
@@ -87,20 +89,23 @@ public final class LodGenerator extends Thread {
     private static int threadCount() {
         if (FarConfig.lodThreads > 0) return Math.min(12, FarConfig.lodThreads);
         int cores = Runtime.getRuntime().availableProcessors();
-        return Math.max(2, Math.min(6, cores / 2));
+        return Math.max(1, Math.min(4, cores / 2));
     }
 
     /** Decides which cells of a level to cover and replaces the plan when it or the player position changed. */
     private void plan(int li) {
         long cell = 1L << li;
         float outer = li >= levels - 1 ? FarConfig.farDistance * 16f : FarConfig.lodOuter(li, levels, 2 * (maxH + 4));
-        int h = (int) Math.min(maxH, Math.ceil(outer / cell) + 24);
+        int h = (int) Math.min(maxH, Math.ceil(outer / cell) + MARGIN);
         // what the finer band and real chunks already cover is not needed
         float inner = Math.max(li == 0 ? 0f : FarConfig.lodOuter(li - 1, levels, 2 * (maxH + 4)), FarPreload.vanillaRadiusBlocks);
-        int in = Math.max(0, (int) (inner / cell) - 2);
-        double cx = worker.camX, cz = worker.camZ;
+        double lx = lookX, lz = lookZ;
+        // the hole in the middle belongs to the finer band / real chunks around the CAMERA, so shrink it by the look-ahead
+        int in = Math.max(0, (int) ((inner - Math.max(Math.abs(lx), Math.abs(lz))) / cell) - 2);
+        double cx = worker.camX + lx, cz = worker.camZ + lz;
         Plan old = plans.get(li);
-        boolean moved = old == null || Math.abs(cx - old.ax) > 16 || Math.abs(cz - old.az) > 16;
+        double thr = Math.max(16.0, 8.0 * cell); // coarse levels restart rarely: their margin is 16 cells wide
+        boolean moved = old == null || Math.abs(cx - old.ax) > thr || Math.abs(cz - old.az) > thr;
         if (old != null && old.h == h && old.in == in && !moved) return;
         int start = ringStart[Math.min(in, maxH + 1)];
         int end = in > h ? start : ringStart[h + 1];
@@ -109,7 +114,7 @@ public final class LodGenerator extends Thread {
                 start, end, cx, cz));
     }
 
-    private void process(ColumnStore.Reader rd, int li, Plan p, int s, int e) {
+    private void process(ColumnStore.Reader rd, GeneratorSampler.Cache cache, int li, Plan p, int s, int e) {
         long cell = 1L << li;
         int sub = g.isEnd() ? (li >= 5 ? 3 : li >= 2 ? 2 : 1) : 1; // End islands are small: take several samples per coarse cell
         rd.reset();
@@ -118,7 +123,7 @@ public final class LodGenerator extends Thread {
             int cx = p.anchorCx + ((o >>> 16) - 512), cz = p.anchorCz + ((o & 0xFFFF) - 512);
             if (rd.get(li, cx, cz) != 0L) continue;
             try {
-                long v = g.sample((int) (cx * cell), (int) (cz * cell), (int) cell, sub);
+                long v = g.sampleCell((int) (cx * cell), (int) (cz * cell), (int) cell, sub, li, cache);
                 long w = v != 0L ? (v | ColumnStore.APPROX) : ColumnStore.VOID;
                 if (store.putIfUnknown(li, cx, cz, w) && v != 0L) worker.invalidateCell(li, cx, cz);
             } catch (Throwable t) {
@@ -129,6 +134,7 @@ public final class LodGenerator extends Thread {
 
     private void workLoop(int id) {
         ColumnStore.Reader rd = store.reader();
+        GeneratorSampler.Cache cache = new GeneratorSampler.Cache();
         int rot = id;
         while (!stop) {
             try {
@@ -148,10 +154,12 @@ public final class LodGenerator extends Thread {
                     int s = p.cursor.getAndAdd(BATCH);
                     if (s >= p.end) continue;
                     int e = Math.min(s + BATCH, p.end);
-                    process(rd, li, p, s, e);
+                    long t0 = System.nanoTime();
+                    process(rd, cache, li, p, s, e);
                     p.finished.addAndGet(e - s);
                     rot = li + 1;
                     did = true;
+                    LoadGovernor.pace(System.nanoTime() - t0);
                     break;
                 }
                 if (!did) Thread.sleep(60);
@@ -181,12 +189,25 @@ public final class LodGenerator extends Thread {
         }
         pool = ws;
         if (stop) for (Thread t : ws) t.interrupt();
+        double px = worker.camX, pz = worker.camZ, vx = 0, vz = 0;
+        long pt = System.nanoTime();
         while (!stop) {
             try {
                 if (!FarConfig.enabled || !FarConfig.generateFromSeed) {
                     Thread.sleep(500);
                     continue;
                 }
+                long nt = System.nanoTime();
+                double dt = Math.max(0.02, (nt - pt) / 1.0e9);
+                vx = vx * 0.6 + ((worker.camX - px) / dt) * 0.4;
+                vz = vz * 0.6 + ((worker.camZ - pz) / dt) * 0.4;
+                px = worker.camX;
+                pz = worker.camZ;
+                pt = nt;
+                // elytra / fast flight: build the LOD a few seconds AHEAD of the player (limited, and ignored when walking)
+                double sp = Math.sqrt(vx * vx + vz * vz), k = sp > 8.0 ? Math.min(320.0, sp * 3.0) / sp : 0.0;
+                lookX = vx * k;
+                lookZ = vz * k;
                 for (int li = 0; li < levels; li++) plan(li);
                 long total = 0, done = 0;
                 boolean allDone = true;

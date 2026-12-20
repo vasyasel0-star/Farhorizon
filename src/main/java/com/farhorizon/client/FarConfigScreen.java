@@ -123,6 +123,12 @@ public final class FarConfigScreen extends Screen {
                 y += step;
                 addRenderableWidget(new IntSlider(xl, y, w, "Перепроверка существ", " тиков", 1, 20, 1, FarConfig.ENTITY_CULL_INTERVAL,
                         "Как часто перепроверяется, видно ли существо. Меньше = реже появляются из ниоткуда, но больше нагрузка."));
+                addRenderableWidget(new IntSlider(xr, y, w, "Нагрузка на процессор", " %", 10, 100, 5, FarConfig.CPU_PERCENT,
+                        "Сколько времени каждый фоновый поток LOD занят работой. Меньше = процессор свободнее, но LOD строится медленнее. "
+                                + "Кнопка «Прогрузить LOD» это ограничение снимает."));
+                y += step;
+                addRenderableWidget(toggle(xl, y, w, "Авто-снижение нагрузки", FarConfig.ADAPTIVE_LOAD,
+                        "Если FPS заметно падает, мод сам притормаживает фоновую работу и возвращает её, когда кадры восстановились."));
             }
             default -> {
                 addRenderableWidget(toggle(xl, y, w, "Совместимость с шейдерами", FarConfig.SHADER_COMPAT,
