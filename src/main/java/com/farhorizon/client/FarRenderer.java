@@ -273,7 +273,8 @@ public final class FarRenderer {
                     float steep = 1.0 - smoothstep(0.35, 0.75, fn.y);
                     base = mix(vColor, vSide, steep);
                     vec3 n = normalize(mix(normalize(vNormal), fn, steep));
-                    diff = 0.55 + 0.45 * max(dot(n, normalize(vec3(0.4, 0.8, 0.3))), 0.0);
+                    // divided by the value of flat ground, so smooth levels are exactly as bright as blocky ones (no brightness steps)
+                    diff = (0.55 + 0.45 * max(dot(n, normalize(vec3(0.4, 0.8, 0.3))), 0.0)) / 0.9316;
                 }
                 float grain = 1.0 + (hash(vCell) - 0.5) * uNoise;
                 // the real vanilla lightmap (sky light 15): exact day/night, moon, rain, gamma setting

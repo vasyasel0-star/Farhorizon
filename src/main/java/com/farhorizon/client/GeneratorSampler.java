@@ -61,33 +61,6 @@ public final class GeneratorSampler {
         }
     }
 
-    /**
-     * Far cells: mean height of n x n samples (box filter) instead of one point. A single sample per 32+ block cell turned
-     * narrow peaks into wide phantom mountains. Colour/wall come from the sample closest to the mean.
-     */
-    private long sampleAvg(int x0, int z0, int cell, int n) {
-        if (n <= 1) return sample(x0 + cell / 2, z0 + cell / 2);
-        int sp = cell / n;
-        long[] vals = new long[n * n];
-        int cnt = 0;
-        double sum = 0;
-        for (int a = 0; a < n; a++) {
-            for (int b = 0; b < n; b++) {
-                long v = sample(x0 + sp * a + sp / 2, z0 + sp * b + sp / 2);
-                if (v == 0L) continue;
-                vals[cnt++] = v;
-                sum += ColumnStore.height(v);
-            }
-        }
-        if (cnt == 0) return 0L;
-        int mean = (int) Math.round(sum / cnt);
-        long best = vals[0];
-        for (int i = 1; i < cnt; i++) {
-            if (Math.abs(ColumnStore.height(vals[i]) - mean) < Math.abs(ColumnStore.height(best) - mean)) best = vals[i];
-        }
-        return ColumnStore.pack(ColumnStore.rgb(best), ColumnStore.side(best), mean, ColumnStore.water(best));
-    }
-
     private long lattice(Cache c, int li, long i, long j, int step) {
         long key = ((i & 0x3FFFFFFL) << 36) | ((j & 0x3FFFFFFL) << 10) | li;
         int h = (int) ((key * -7046029254386353131L) >>> 49);
@@ -103,16 +76,23 @@ public final class GeneratorSampler {
      * cells under 4 blocks use a 4-block lattice, far cells (8+ blocks) use a lattice of twice the cell size.
      * Costs 1/16 .. 1/4 of the generator calls of sampling every cell. The End keeps exact sampling (small islands).
      */
-    public long sampleCell(int x0, int z0, int cell, int sub, int li, Cache c) {
+    /**
+     * Lattice spacing in blocks: 4 for cells under 4, twice the cell up to level 4, 48 at level 5 (so features of ~50 blocks
+     * are not lost), one cell beyond. q == 0 (preview) uses a lattice twice as sparse: the whole view appears almost at once.
+     */
+    private static int latticeStep(int li, int cell, int q) {
+        int st = li <= 1 ? 4 : li <= 4 ? cell * 2 : li == 5 ? 48 : cell;
+        return q == 0 && li >= 2 ? st * 2 : st;
+    }
+
+    public long sampleCell(int x0, int z0, int cell, int sub, int li, int q, Cache c) {
         if (end) return sample(x0, z0, cell, sub);
-        if (li >= 3) return sampleAvg(x0, z0, cell, li >= 5 ? 2 : 1);
-        int step = li <= 1 ? 4 : 0;
-        if (step == 0) return sample(x0, z0, cell, 1);
+        int step = latticeStep(li, cell, q);
         double u = (x0 + cell * 0.5) / step, w = (z0 + cell * 0.5) / step;
         long i = (long) Math.floor(u), j = (long) Math.floor(w);
         double fx = u - i, fz = w - j;
-        long a = lattice(c, li, i, j, step), b = lattice(c, li, i + 1, j, step);
-        long d = lattice(c, li, i, j + 1, step), e = lattice(c, li, i + 1, j + 1, step);
+        long a = lattice(c, li + 16 * q, i, j, step), b = lattice(c, li + 16 * q, i + 1, j, step);
+        long d = lattice(c, li + 16 * q, i, j + 1, step), e = lattice(c, li + 16 * q, i + 1, j + 1, step);
         long near = fz < 0.5 ? (fx < 0.5 ? a : b) : (fx < 0.5 ? d : e);
         if (near == 0L) return 0L;
         if (a == 0L || b == 0L || d == 0L || e == 0L) return near;

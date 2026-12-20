@@ -54,6 +54,17 @@ public final class ColumnStore {
     /** "Sampled, nothing to draw here" (void). Remembered so it is never sampled again. Treated as unknown by the renderer. */
     public static final long VOID = (1L << 60) | APPROX;
 
+    /** Quick coarse preview from the generator; the generator replaces it with the finer version later. Always also APPROX. */
+    public static final long LOW = 1L << 61;
+
+    public static boolean isLow(long v) {
+        return (v & LOW) != 0L;
+    }
+
+    public static boolean isVoid(long v) {
+        return (v & ~LOW) == VOID;
+    }
+
     public static boolean isApprox(long v) {
         return (v & APPROX) != 0L;
     }
@@ -164,6 +175,19 @@ public final class ColumnStore {
         int i = ((cz & 63) << 6) | (cx & 63);
         synchronized (r) {
             if (r.data[i] != 0L) return false;
+            r.data[i] = v;
+            r.dirty = true;
+            return true;
+        }
+    }
+
+    /** Writes when the cell is unknown or only holds a coarse generator preview. */
+    public boolean putIfUnknownOrLow(int level, int cx, int cz, long v) {
+        Region r = region(level, cx >> 6, cz >> 6);
+        int i = ((cz & 63) << 6) | (cx & 63);
+        synchronized (r) {
+            long ex = r.data[i];
+            if (ex != 0L && !isLow(ex)) return false;
             r.data[i] = v;
             r.dirty = true;
             return true;

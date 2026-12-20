@@ -94,7 +94,7 @@ public final class FarConfig {
         DISABLE_FOG = b.comment("Убрать туман на краю ванильных чанков и на краю LOD (под водой, в лаве и при слепоте туман остаётся).")
                 .define("disableFog", true);
         CPU_PERCENT = b.comment("Сколько времени (в процентах) каждый фоновый поток LOD может быть занят. Остальное он спит. Меньше = меньше нагрузка на процессор, дольше строится LOD. Кнопка «Прогрузить LOD» это ограничение снимает.")
-                .defineInRange("cpuPercent", 50, 10, 100);
+                .defineInRange("cpuPercent", 40, 10, 100);
         ADAPTIVE_LOAD = b.comment("Сам снижать фоновую нагрузку, когда FPS заметно падает (и возвращать, когда FPS восстанавливается).")
                 .define("adaptiveLoad", true);
         LOD_THREADS = b.comment("Сколько потоков строит LOD по сиду мира (0 = автоматически: половина ядер процессора, от 2 до 6). Больше = быстрее прогрузка, но выше нагрузка на процессор.")
@@ -106,7 +106,7 @@ public final class FarConfig {
     public static volatile boolean disableFog = true, adaptiveLoad = true, enabled = true, frustumCulling = true, readSavedChunks = true, diskCache = true,
             shaderCompat = true, entityCulling = true, fillGaps = true, shaderDepthCompress = true, generateFromSeed = true;
     public static volatile int farDistance = 256, lodBaseRadius = 192, gridSize = 256, heightBias = 2, fogStart = 70,
-            vanillaOverlap = 1, samplesPerPass = 16000, uploadRows = 96, lodThreads = 0, cpuPercent = 50, entityCullRange = 64, entityCullInterval = 3,
+            vanillaOverlap = 1, samplesPerPass = 16000, uploadRows = 96, lodThreads = 0, cpuPercent = 40, entityCullRange = 64, entityCullInterval = 3,
             scanBudgetMs = 2, saveReadsPerSec = 300, blockyLevels = 3, shaderMode = 0;
 
     private FarConfig() {}

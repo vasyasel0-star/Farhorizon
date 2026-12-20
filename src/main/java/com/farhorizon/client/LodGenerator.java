@@ -19,11 +19,13 @@ public final class LodGenerator extends Thread {
 
     private static final class Plan {
         final int h, in, anchorCx, anchorCz, start, end;
+        final int q; // 0 = coarse preview, 1 = normal quality
         final double ax, az;
         final AtomicInteger cursor;
         final AtomicInteger finished = new AtomicInteger();
 
-        Plan(int h, int in, int anchorCx, int anchorCz, int start, int end, double ax, double az) {
+        Plan(int h, int in, int anchorCx, int anchorCz, int start, int end, double ax, double az, int q) {
+            this.q = q;
             this.h = h;
             this.in = in;
             this.anchorCx = anchorCx;
@@ -111,21 +113,35 @@ public final class LodGenerator extends Thread {
         int end = in > h ? start : ringStart[h + 1];
         plans.set(li, new Plan(h, in,
                 (int) Math.floorDiv((long) Math.floor(cx), cell), (int) Math.floorDiv((long) Math.floor(cz), cell),
-                start, end, cx, cz));
+                start, end, cx, cz, previewFirst(li) ? 0 : 1));
+    }
+
+    /** Far levels first get a quick sparse preview, then the normal pass refines it. */
+    private boolean previewFirst(int li) {
+        return li >= 2 && !g.isEnd();
+    }
+
+    private void upgrade(int li) {
+        Plan p = plans.get(li);
+        if (p == null || p.q != 0 || p.finished.get() < p.end - p.start) return;
+        plans.compareAndSet(li, p, new Plan(p.h, p.in, p.anchorCx, p.anchorCz, p.start, p.end, p.ax, p.az, 1));
     }
 
     private void process(ColumnStore.Reader rd, GeneratorSampler.Cache cache, int li, Plan p, int s, int e) {
+        final int q = p.q;
         long cell = 1L << li;
         int sub = g.isEnd() ? (li >= 5 ? 3 : li >= 2 ? 2 : 1) : 1; // End islands are small: take several samples per coarse cell
         rd.reset();
         for (int i = s; i < e; i++) {
             int o = ring[i];
             int cx = p.anchorCx + ((o >>> 16) - 512), cz = p.anchorCz + ((o & 0xFFFF) - 512);
-            if (rd.get(li, cx, cz) != 0L) continue;
+            long ex = rd.get(li, cx, cz);
+            if (ex != 0L && !(q == 1 && ColumnStore.isLow(ex))) continue;
             try {
-                long v = g.sampleCell((int) (cx * cell), (int) (cz * cell), (int) cell, sub, li, cache);
-                long w = v != 0L ? (v | ColumnStore.APPROX) : ColumnStore.VOID;
-                if (store.putIfUnknown(li, cx, cz, w) && v != 0L) worker.invalidateCell(li, cx, cz);
+                long v = g.sampleCell((int) (cx * cell), (int) (cz * cell), (int) cell, sub, li, q, cache);
+                long w = (v != 0L ? (v | ColumnStore.APPROX) : ColumnStore.VOID) | (q == 0 ? ColumnStore.LOW : 0L);
+                boolean wrote = q == 0 ? store.putIfUnknown(li, cx, cz, w) : store.putIfUnknownOrLow(li, cx, cz, w);
+                if (wrote && v != 0L) worker.invalidateCell(li, cx, cz);
             } catch (Throwable t) {
                 // a modded generator may refuse a column; just skip it
             }
@@ -147,10 +163,10 @@ public final class LodGenerator extends Thread {
                     continue;
                 }
                 boolean did = false;
-                for (int k = 0; k < levels; k++) {
+                for (int pass = 0; pass < 2 && !did; pass++) for (int k = 0; k < levels; k++) {
                     int li = (rot + k) % levels;
                     Plan p = plans.get(li);
-                    if (p == null) continue;
+                    if (p == null || (pass == 0 && p.q != 0)) continue; // previews of every level go before refinement
                     int s = p.cursor.getAndAdd(BATCH);
                     if (s >= p.end) continue;
                     int e = Math.min(s + BATCH, p.end);
@@ -209,15 +225,17 @@ public final class LodGenerator extends Thread {
                 lookX = vx * k;
                 lookZ = vz * k;
                 for (int li = 0; li < levels; li++) plan(li);
+                for (int li = 0; li < levels; li++) upgrade(li);
                 long total = 0, done = 0;
                 boolean allDone = true;
                 for (int li = 0; li < levels; li++) {
                     Plan p = plans.get(li);
                     if (p == null) continue;
                     int tot = p.end - p.start, f = Math.min(tot, p.finished.get());
+                    boolean twoPass = previewFirst(li);
                     total += tot;
-                    done += f;
-                    if (f < tot) allDone = false;
+                    done += twoPass ? (p.q == 0 ? f * 3L / 10 : tot * 3L / 10 + f * 7L / 10) : f;
+                    if (f < tot || p.q == 0 && twoPass) allDone = false;
                 }
                 FarPreload.genProgress = total == 0 ? 1f : (float) ((double) done / total);
                 FarPreload.genDone = allDone;

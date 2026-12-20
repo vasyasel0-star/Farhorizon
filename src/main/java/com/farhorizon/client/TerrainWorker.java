@@ -144,7 +144,7 @@ public final class TerrainWorker extends Thread {
         long v = rd.get(li, (int) ccx, (int) ccz);
         int water = 0;
         float r = 0f, g = 0f, h = UNKNOWN;
-        if (v != 0L && v != ColumnStore.VOID) {
+        if (v != 0L && !ColumnStore.isVoid(v)) {
             r = (float) ColumnStore.rgb(v);
             g = (float) ColumnStore.side(v);
             water = ColumnStore.water(v) & 255;
